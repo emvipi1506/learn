@@ -14,7 +14,9 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../store/AppContext';
-import { SEJONG1_LESSONS_META } from '../data/koreanVocab';
+import { VOCABULARY_BANK } from '../data/vocabulary';
+import { IE_CROWN_TOPIC_FILTERS } from '../data/ieCrownVocab';
+import { KOREAN_VOCAB_BANK, SEJONG1_LESSONS_META } from '../data/koreanVocab';
 import { formatIntervalLabel, isCardDue, type ReviewRating } from '../lib/srs';
 import {
   cleanKoreanExampleForTTS,
@@ -23,18 +25,18 @@ import {
   speakText,
   stopSpeaking,
 } from '../lib/speech';
-import type { ActNumber, StudyLanguage } from '../types';
+import type { ActNumber, StudyLanguage, VocabItem } from '../types';
 
 const LIBRARY_PAGE_SIZE = 30;
+const EN_BUILTIN_VOCAB: VocabItem[] = VOCABULARY_BANK.map((v) => ({ ...v, lang: 'en' as const }));
 
 export function VocabPage() {
   const {
-    allVocabItems,
+    customVocab,
     vocabSRS,
     savedVocabIds,
     activeStudyLang,
     setActiveStudyLang,
-    nowTick,
     dueVocabByLang,
     reviewVocabCard,
     toggleSavedVocab,
@@ -43,8 +45,17 @@ export function VocabPage() {
     deleteCustomVocab,
   } = useApp();
 
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const allVocabItems = useMemo<VocabItem[]>(
+    () => [...customVocab, ...EN_BUILTIN_VOCAB, ...KOREAN_VOCAB_BANK],
+    [customVocab]
+  );
+
   const [mode, setMode] = useState<'review' | 'library'>('review');
   const [actFilter, setActFilter] = useState<ActNumber | 'all' | 'custom'>('all');
+  const [enTopicFilter, setEnTopicFilter] = useState<string>('all');
   const [koLessonFilter, setKoLessonFilter] = useState<number | 'all' | 'grammar' | 'custom'>('all');
   const [query, setQuery] = useState('');
   const [flipped, setFlipped] = useState(false);
@@ -57,15 +68,22 @@ export function VocabPage() {
   const touchStartYRef = useRef<number | null>(null);
   const didScrollCardRef = useRef(false);
 
-  // Dừng phát âm khi rời trang VocabPage
+  // Dừng phát âm khi rời trang VocabPage & cập nhật mốc kiểm tra thẻ đến hạn khi đang mở trang
   useEffect(() => {
-    return () => stopSpeaking();
+    const id = window.setInterval(() => {
+      setNowTick(Date.now());
+    }, 30_000);
+    return () => {
+      window.clearInterval(id);
+      stopSpeaking();
+    };
   }, []);
 
   // Reset số thẻ hiển thị trong Kho Thẻ khi đổi ngôn ngữ hoặc bộ lọc
   useEffect(() => {
     setVisibleCount(LIBRARY_PAGE_SIZE);
-  }, [activeStudyLang, koLessonFilter, actFilter, query]);
+    setConfirmDeleteId(null);
+  }, [activeStudyLang, koLessonFilter, actFilter, enTopicFilter, query]);
 
   // Form thêm thẻ bài học trên trường / lớp ngoài
   const [formWord, setFormWord] = useState('');
@@ -124,6 +142,7 @@ export function VocabPage() {
     setFlipped(false);
     setCardNonce((n) => n + 1);
     setActFilter('all');
+    setEnTopicFilter('all');
     setKoLessonFilter('all');
     setQuery('');
     setFormFeedback('');
@@ -161,6 +180,8 @@ export function VocabPage() {
       } else {
         if (actFilter === 'custom' && !v.isCustom) return false;
         if (typeof actFilter === 'number' && v.act !== actFilter) return false;
+        if (enTopicFilter === 'ie_crown_all' && !v.topic.startsWith('IE CROWN')) return false;
+        if (enTopicFilter !== 'all' && enTopicFilter !== 'ie_crown_all' && v.topic !== enTopicFilter) return false;
       }
       if (!q) return true;
       return (
@@ -171,7 +192,23 @@ export function VocabPage() {
         (v.grammarNoteVi?.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [langItems, isKorean, koLessonFilter, actFilter, query]);
+  }, [langItems, isKorean, koLessonFilter, actFilter, enTopicFilter, query]);
+
+  const activeEnTopicMeta = useMemo(() => {
+    if (isKorean || enTopicFilter === 'all') return null;
+    if (enTopicFilter === 'ie_crown_all') {
+      return { key: 'ie_crown_all', label: 'Toàn bộ kho IE CROWN (17 Slides & 4 Sách)' };
+    }
+    return IE_CROWN_TOPIC_FILTERS.find((t) => t.key === enTopicFilter) ?? null;
+  }, [isKorean, enTopicFilter]);
+
+  const activeEnTopicIds = useMemo(() => {
+    if (!activeEnTopicMeta) return [];
+    return filteredLibrary.map((v) => v.id);
+  }, [activeEnTopicMeta, filteredLibrary]);
+
+  const activeEnTopicAllSaved =
+    activeEnTopicIds.length > 0 && activeEnTopicIds.every((id) => savedSet.has(id));
 
   const activeKoLessonMeta = useMemo(() => {
     if (!isKorean || typeof koLessonFilter !== 'number') return null;
@@ -195,6 +232,7 @@ export function VocabPage() {
     stopSpeaking();
     setFlipped(false);
     setCardNonce((n) => n + 1);
+    setNowTick(Date.now());
     reviewVocabCard(currentCard.id, rating);
   };
 
@@ -223,6 +261,7 @@ export function VocabPage() {
         stopSpeaking();
         setFlipped(false);
         setCardNonce((n) => n + 1);
+        setNowTick(Date.now());
         reviewVocabCard(currentCard.id, rating);
       }
     };
@@ -867,6 +906,58 @@ export function VocabPage() {
             )}
           </div>
 
+          {!isKorean && (
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  { key: 'all', label: 'Tất cả chủ đề' },
+                  { key: 'ie_crown_all', label: 'IE CROWN (90)' },
+                  ...IE_CROWN_TOPIC_FILTERS,
+                ] as { key: string; label: string }[]
+              ).map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => setEnTopicFilter(item.key)}
+                  className={`px-3 py-1.5 text-xs uppercase tracking-wider shrink-0 border transition cursor-pointer ${
+                    enTopicFilter === item.key
+                      ? 'bg-[#C5A059]/20 border-[#E2C88D] text-[#E2C88D] font-semibold'
+                      : 'bg-[#0D0C0A] border-[#C5A059]/20 text-[#968D80] hover:text-[#ECE6D8]'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {activeEnTopicMeta && activeEnTopicIds.length > 0 && (
+            <div className="sanctuary-panel p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-l-2 border-l-[#C5A059]">
+              <div className="space-y-1">
+                <p className="text-[10px] uppercase tracking-[0.2em] text-[#C5A059]">
+                  IE CROWN • {activeEnTopicIds.length} thẻ đang lọc
+                </p>
+                <p className="text-base font-semibold text-[#F4EFE4]">{activeEnTopicMeta.label}</p>
+                <p className="text-xs text-[#968D80]">
+                  Thêm nhanh toàn bộ thẻ thuộc nhóm này vào bộ ôn tập lặp lại ngắt quãng (SRS).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBatchSavedVocab(activeEnTopicIds, !activeEnTopicAllSaved)}
+                className={`px-4 py-2.5 text-xs uppercase tracking-[0.14em] shrink-0 cursor-pointer border transition ${
+                  activeEnTopicAllSaved
+                    ? 'bg-[#4E8A6E]/20 border-[#4E8A6E] text-[#7BC2A0] hover:bg-[#8E2933]/20 hover:border-[#B83B47] hover:text-[#F2B5BC]'
+                    : 'btn-brass'
+                }`}
+              >
+                {activeEnTopicAllSaved
+                  ? `Đã thêm đủ (${activeEnTopicIds.length} thẻ) ✓ (Bấm để bỏ)`
+                  : `+ Thêm cả ${activeEnTopicIds.length} thẻ vào SRS`}
+              </button>
+            </div>
+          )}
+
           {activeKoLessonMeta && (
             <div className="sanctuary-panel p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-l-2 border-l-[#4E8A6E]">
               <div className="space-y-1">
@@ -955,20 +1046,37 @@ export function VocabPage() {
                           >
                             {saved ? <BookmarkCheck className="w-3.5 h-3.5" /> : <BookmarkPlus className="w-3.5 h-3.5" />}
                           </button>
-                          {v.isCustom && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (window.confirm(`Xóa thẻ "${v.word}" khỏi Sổ Từ Vựng SRS?`)) {
-                                  deleteCustomVocab(v.id);
-                                }
-                              }}
-                              className="p-2 bg-[#0B0A08] border border-[#8E2933]/40 hover:border-[#B83B47] text-[#F2B5BC] cursor-pointer"
-                              aria-label="Xóa thẻ tự tạo"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
+                          {v.isCustom &&
+                            (confirmDeleteId === v.id ? (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setConfirmDeleteId(null);
+                                    deleteCustomVocab(v.id);
+                                  }}
+                                  className="px-2 py-1.5 bg-[#8E2933] border border-[#E2C88D]/60 text-[10px] font-semibold uppercase tracking-wider text-[#F6EFE2] cursor-pointer"
+                                >
+                                  Xóa
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="px-2 py-1.5 bg-[#0B0A08] border border-[#C5A059]/25 text-[10px] uppercase tracking-wider text-[#968D80] hover:text-[#ECE6D8] cursor-pointer"
+                                >
+                                  Hủy
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(v.id)}
+                                className="p-2 bg-[#0B0A08] border border-[#8E2933]/40 hover:border-[#B83B47] text-[#F2B5BC] cursor-pointer"
+                                aria-label="Xóa thẻ tự tạo"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            ))}
                         </div>
                       </div>
 

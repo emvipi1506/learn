@@ -1,15 +1,13 @@
-import { useState } from 'react';
+import { Suspense, lazy, useState } from 'react';
 import { ArrowRight, Check, Compass, Layers, Target } from 'lucide-react';
 import { useApp } from '../store/AppContext';
 import { ACTS, DAILY_QUESTS, estimateMonthsToTarget, getRankTitle } from '../data/roadmap';
 import {
-  LISTENING_LESSONS,
-  READING_LESSONS,
-  SPEAKING_LESSONS,
-  WRITING_LESSONS,
-} from '../data/lessons';
-import { PlacementModal } from '../components/PlacementModal';
-import { SubmissionDetailModal } from '../components/SubmissionDetailModal';
+  LISTENING_LESSON_META,
+  READING_LESSON_META,
+  SPEAKING_LESSON_META,
+  WRITING_LESSON_META,
+} from '../data/lessonIndex';
 import { RuneDivider } from '../components/Ornament';
 import { SkillRadarChart } from '../components/SkillRadarChart';
 import {
@@ -20,6 +18,13 @@ import {
   WritingQuillArt,
 } from '../components/DarkArtworks';
 import type { NavTab, PracticeSubmission } from '../types';
+
+const PlacementModal = lazy(() =>
+  import('../components/PlacementModal').then((m) => ({ default: m.PlacementModal }))
+);
+const SubmissionDetailModal = lazy(() =>
+  import('../components/SubmissionDetailModal').then((m) => ({ default: m.SubmissionDetailModal }))
+);
 
 export function DashboardPage({ onNavigate }: { onNavigate: (tab: NavTab) => void }) {
   const {
@@ -57,8 +62,8 @@ export function DashboardPage({ onNavigate }: { onNavigate: (tab: NavTab) => voi
       title: 'Listening',
       vi: 'Thính Giác & Chép Chính Tả',
       band: profile.skillBands.listening,
-      done: LISTENING_LESSONS.filter((l) => lessonProgress[l.id]).length,
-      total: LISTENING_LESSONS.length,
+      done: LISTENING_LESSON_META.filter((l) => lessonProgress[l.id]).length,
+      total: LISTENING_LESSON_META.length,
       Art: ListeningBellArt,
     },
     {
@@ -67,8 +72,8 @@ export function DashboardPage({ onNavigate }: { onNavigate: (tab: NavTab) => voi
       title: 'Reading',
       vi: 'Cổ Thư Đọc Hiểu Học Thuật',
       band: profile.skillBands.reading,
-      done: READING_LESSONS.filter((l) => lessonProgress[l.id]).length,
-      total: READING_LESSONS.length,
+      done: READING_LESSON_META.filter((l) => lessonProgress[l.id]).length,
+      total: READING_LESSON_META.length,
       Art: ReadingTomeArt,
     },
     {
@@ -77,8 +82,8 @@ export function DashboardPage({ onNavigate }: { onNavigate: (tab: NavTab) => voi
       title: 'Writing',
       vi: 'Bàn Khắc Luận & AI Chấm',
       band: profile.skillBands.writing,
-      done: WRITING_LESSONS.filter((l) => lessonProgress[l.id]).length,
-      total: WRITING_LESSONS.length,
+      done: WRITING_LESSON_META.filter((l) => lessonProgress[l.id]).length,
+      total: WRITING_LESSON_META.length,
       Art: WritingQuillArt,
     },
     {
@@ -87,18 +92,18 @@ export function DashboardPage({ onNavigate }: { onNavigate: (tab: NavTab) => voi
       title: 'Speaking',
       vi: 'Lò Luyện Thanh Âm & Thu Âm',
       band: profile.skillBands.speaking,
-      done: SPEAKING_LESSONS.filter((l) => lessonProgress[l.id]).length,
-      total: SPEAKING_LESSONS.length,
+      done: SPEAKING_LESSON_META.filter((l) => lessonProgress[l.id]).length,
+      total: SPEAKING_LESSON_META.length,
       Art: SpeakingBrazierArt,
     },
   ];
 
   const totalCompletedLessons = Object.keys(lessonProgress).length;
   const totalLessons =
-    LISTENING_LESSONS.length +
-    READING_LESSONS.length +
-    WRITING_LESSONS.length +
-    SPEAKING_LESSONS.length;
+    LISTENING_LESSON_META.length +
+    READING_LESSON_META.length +
+    WRITING_LESSON_META.length +
+    SPEAKING_LESSON_META.length;
 
   return (
     <div className="space-y-8">
@@ -391,11 +396,19 @@ export function DashboardPage({ onNavigate }: { onNavigate: (tab: NavTab) => voi
         </section>
       )}
 
-      <PlacementModal open={placementOpen} onClose={() => setPlacementOpen(false)} />
-      <SubmissionDetailModal
-        submission={selectedSubmission}
-        onClose={() => setSelectedSubmission(null)}
-      />
+      {placementOpen && (
+        <Suspense fallback={null}>
+          <PlacementModal open={placementOpen} onClose={() => setPlacementOpen(false)} />
+        </Suspense>
+      )}
+      {selectedSubmission && (
+        <Suspense fallback={null}>
+          <SubmissionDetailModal
+            submission={selectedSubmission}
+            onClose={() => setSelectedSubmission(null)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

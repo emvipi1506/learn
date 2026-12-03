@@ -14,8 +14,9 @@ import { LISTENING_LESSONS } from '../data/lessons';
 import { useApp } from '../store/AppContext';
 import { isTTSSupported, speakText, stopSpeaking } from '../lib/speech';
 import { ListeningBellArt } from '../components/DarkArtworks';
+import type { ListeningQuestion } from '../types';
 
-function normalizeAnswer(str: string): string {
+export function normalizeListeningAnswer(str: string): string {
   return str
     .toLowerCase()
     .replace(/[.,!?;:'"()-]/g, '')
@@ -23,13 +24,26 @@ function normalizeAnswer(str: string): string {
     .trim();
 }
 
+export function isListeningAnswerCorrect(
+  question: Pick<ListeningQuestion, 'answer' | 'acceptedAnswers'>,
+  userRaw: string
+): boolean {
+  const userVal = normalizeListeningAnswer(userRaw);
+  if (!userVal) return false;
+  const candidates =
+    question.acceptedAnswers && question.acceptedAnswers.length > 0
+      ? [question.answer, ...question.acceptedAnswers]
+      : [question.answer];
+  return candidates.some((candidate) => normalizeListeningAnswer(candidate) === userVal);
+}
+
 /**
  * So khớp chính tả bảo toàn đúng thứ tự từ bằng LCS (tránh gõ sai thứ tự hoặc lặp từ vẫn được tính đúng)
  */
 export function computeDictationDiff(target: string, input: string): { word: string; matched: boolean }[] {
   const targetWords = target.split(/\s+/).filter(Boolean);
-  const targetNorm = targetWords.map(normalizeAnswer);
-  const typedNorm = normalizeAnswer(input).split(' ').filter(Boolean);
+  const targetNorm = targetWords.map(normalizeListeningAnswer);
+  const typedNorm = normalizeListeningAnswer(input).split(' ').filter(Boolean);
 
   const m = targetNorm.length;
   const n = typedNorm.length;
@@ -196,17 +210,8 @@ export function ListeningPage() {
     cancelPlayback();
   };
 
-  const isQuestionCorrect = (qId: string, expected: string): boolean => {
-    const userVal = normalizeAnswer(answers[qId] || '');
-    const expVal = normalizeAnswer(expected);
-    if (!userVal) return false;
-    if (expVal === '10') {
-      return /^(10|ten)(\s+(new\s+)?words?)?$/.test(userVal);
-    }
-    if (expVal === '8') {
-      return /^(8|eight)(\s+books?)?$/.test(userVal);
-    }
-    return userVal === expVal;
+  const isQuestionCorrect = (q: ListeningQuestion): boolean => {
+    return isListeningAnswerCorrect(q, answers[q.id] || '');
   };
 
   const handleSubmit = () => {
@@ -218,7 +223,7 @@ export function ListeningPage() {
     setSubmitWarning(null);
     let correct = 0;
     for (const q of lesson.questions) {
-      if (isQuestionCorrect(q.id, q.answer)) correct += 1;
+      if (isQuestionCorrect(q)) correct += 1;
     }
     const score = Math.round((correct / lesson.questions.length) * 100);
     setSubmitted(true);
@@ -457,7 +462,7 @@ export function ListeningPage() {
 
         <div className="space-y-4">
           {lesson.questions.map((q, index) => {
-            const correct = submitted ? isQuestionCorrect(q.id, q.answer) : false;
+            const correct = submitted ? isQuestionCorrect(q) : false;
             return (
               <div key={q.id} className="p-4 bg-[#0B0A08] border border-[#C5A059]/16 space-y-3">
                 <p className="text-sm sm:text-base font-medium text-[#ECE6D8]">
@@ -469,7 +474,8 @@ export function ListeningPage() {
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {q.options.map((opt) => {
                       const picked = answers[q.id] === opt;
-                      const isRightOpt = submitted && normalizeAnswer(opt) === normalizeAnswer(q.answer);
+                      const isRightOpt =
+                        submitted && normalizeListeningAnswer(opt) === normalizeListeningAnswer(q.answer);
                       const isWrongPick = submitted && picked && !isRightOpt;
                       return (
                         <button

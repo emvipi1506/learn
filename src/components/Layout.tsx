@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   BookOpen,
   Cloud,
@@ -44,6 +44,20 @@ const NAV_ITEMS: {
 export function Layout({ activeTab, onSelectTab, children }: LayoutProps) {
   const { profile, dueVocabCount, syncStatus, cloudUserEmail } = useApp();
   const [skillSheetOpen, setSkillSheetOpen] = useState(false);
+
+  useEffect(() => {
+    if (!skillSheetOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSkillSheetOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [skillSheetOpen]);
 
   const rank = getRankTitle(profile.level);
   const nextXp = getXpForNextLevel(profile.level);
@@ -238,6 +252,9 @@ export function Layout({ activeTab, onSelectTab, children }: LayoutProps) {
       {/* === BẢNG CHỌN 4 KỸ NĂNG CHO iOS === */}
       {skillSheetOpen && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Chọn điện kỹ năng IELTS"
           className="lg:hidden fixed inset-0 z-40 flex items-end bg-black/75 backdrop-blur-sm"
           onClick={() => setSkillSheetOpen(false)}
         >

@@ -77,6 +77,7 @@ export interface ListeningQuestion {
   prompt: string;
   options?: string[];
   answer: string;
+  acceptedAnswers?: string[];
   explanationVi: string;
 }
 

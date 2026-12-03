@@ -99,6 +99,9 @@ create table if not exists public.practice_submissions (
   created_at timestamptz not null default now()
 );
 
+create index if not exists idx_practice_submissions_user_created
+  on public.practice_submissions (user_id, created_at desc);
+
 -- 6. Bảng nhật ký học tập hàng ngày (Daily Quests)
 create table if not exists public.daily_logs (
   id uuid primary key default gen_random_uuid(),

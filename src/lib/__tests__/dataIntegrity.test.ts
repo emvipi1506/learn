@@ -1,7 +1,24 @@
 import { describe, expect, it } from 'vitest';
 import { KOREAN_VOCAB_BANK } from '../../data/koreanVocab';
-import { READING_LESSONS, SPEAKING_LESSONS, WRITING_LESSONS } from '../../data/lessons';
+import {
+  LISTENING_LESSONS,
+  READING_LESSONS,
+  SPEAKING_LESSONS,
+  WRITING_LESSONS,
+} from '../../data/lessons';
+import {
+  LISTENING_LESSON_META,
+  READING_LESSON_META,
+  SPEAKING_LESSON_META,
+  WRITING_LESSON_META,
+} from '../../data/lessonIndex';
 import { VOCABULARY_BANK } from '../../data/vocabulary';
+import {
+  BUILTIN_VOCAB_INDEX,
+  STARTER_EN_ACT1_IDS,
+  STARTER_KO_IDS,
+  countDueVocabByLang,
+} from '../../data/vocabIndex';
 import { estimateMonthsToTarget } from '../../data/roadmap';
 
 describe('Tính toàn vẹn học liệu & lộ trình (Data Integrity)', () => {
@@ -73,5 +90,45 @@ describe('Tính toàn vẹn học liệu & lộ trình (Data Integrity)', () => 
     const est = estimateMonthsToTarget(3.0, 6.5, 30); // clamped lên 60p/ngày
     expect(est.hoursNeeded).toBe(630);
     expect(est.months).toBe(21);
+  });
+
+  it('vocabIndex khớp tuyệt đối 1-1 với VOCABULARY_BANK (33 thẻ EN) và KOREAN_VOCAB_BANK (317 thẻ KO)', () => {
+    const expected = [
+      ...VOCABULARY_BANK.map((v) => ({ id: v.id, lang: 'en' as const, act: v.act })),
+      ...KOREAN_VOCAB_BANK.map((v) => ({ id: v.id, lang: 'ko' as const, act: v.act })),
+    ];
+    expect(BUILTIN_VOCAB_INDEX).toEqual(expected);
+
+    const expectedStarterEn = VOCABULARY_BANK.filter((v) => v.act === 1).map((v) => v.id);
+    const expectedStarterKo = KOREAN_VOCAB_BANK.filter((v) => v.lessonNum === 6)
+      .slice(0, 10)
+      .map((v) => v.id);
+    expect(STARTER_EN_ACT1_IDS).toEqual(expectedStarterEn);
+    expect(STARTER_KO_IDS).toEqual(expectedStarterKo);
+
+    const counts = countDueVocabByLang(
+      [...STARTER_EN_ACT1_IDS, ...STARTER_KO_IDS, 'ko_custom_test'],
+      {},
+      [{ id: 'ko_custom_test', lang: 'ko' }]
+    );
+    expect(counts).toEqual({
+      en: expectedStarterEn.length,
+      ko: expectedStarterKo.length + 1,
+    });
+  });
+
+  it('lessonIndex khớp tuyệt đối 1-1 với 4 danh sách bài học trong lessons.ts', () => {
+    expect(LISTENING_LESSON_META).toEqual(
+      LISTENING_LESSONS.map((l) => ({ id: l.id, skill: 'listening', act: l.act }))
+    );
+    expect(READING_LESSON_META).toEqual(
+      READING_LESSONS.map((l) => ({ id: l.id, skill: 'reading', act: l.act }))
+    );
+    expect(WRITING_LESSON_META).toEqual(
+      WRITING_LESSONS.map((l) => ({ id: l.id, skill: 'writing', act: l.act }))
+    );
+    expect(SPEAKING_LESSON_META).toEqual(
+      SPEAKING_LESSONS.map((l) => ({ id: l.id, skill: 'speaking', act: l.act }))
+    );
   });
 });

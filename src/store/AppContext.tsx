@@ -1,22 +1,25 @@
+// d:\App\english\src\store\AppContext.tsx
+// TypeScript React / AppContext.tsx / Browser PWA / Global State, Delta Cloud Sync & Band Ceiling
+
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { isSupabaseConfigured, supabase } from '../lib/supabase';
-import { calculateNextSRS, createInitialSRS, isCardDue, type ReviewRating } from '../lib/srs';
+import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabase';
+import { calculateNextSRS, createInitialSRS, type ReviewRating } from '../lib/srs';
 import { getSavedGeminiKey, saveGeminiKey } from '../lib/gemini';
+import { computeSyncDelta, hasAnySyncDelta } from '../lib/syncDiff';
 import {
   applyXpGain,
   computeNewlyCompletedQuestXp,
   createFreshDaily,
   generateSubmissionId,
   getTodayStr,
-  isValidUuid,
   mergePersistedStates,
   sanitizeAiFeedback,
   sanitizeImportedState,
   type PersistedState,
 } from '../lib/syncMerge';
 import { roundIeltsBand } from '../data/roadmap';
-import { VOCABULARY_BANK } from '../data/vocabulary';
-import { KOREAN_VOCAB_BANK } from '../data/koreanVocab';
+import { computeCappedLessonSkillBand, LESSON_ACT_BY_ID } from '../data/lessonIndex';
+import { countDueVocabByLang, STARTER_EN_ACT1_IDS, STARTER_KO_IDS } from '../data/vocabIndex';
 import type {
   ActNumber,
   DailyProgress,
@@ -32,10 +35,7 @@ import type {
 
 const STORAGE_KEY = 'grimoire_ielts_state_v1';
 const ACTIVE_LANG_STORAGE_KEY = 'grimoire_active_study_lang';
-
-const STARTER_KO_IDS = KOREAN_VOCAB_BANK.filter((v) => v.lessonNum === 6)
-  .slice(0, 10)
-  .map((v) => v.id);
+const PUSH_DEBOUNCE_MS = 1200;
 
 function getSavedStudyLang(): StudyLanguage {
   try {
@@ -80,10 +80,7 @@ function getDefaultState(): PersistedState {
     },
     lessonProgress: {},
     vocabSRS: {},
-    savedVocabIds: [
-      ...VOCABULARY_BANK.filter((v) => v.act === 1).map((v) => v.id),
-      ...STARTER_KO_IDS,
-    ],
+    savedVocabIds: [...STARTER_EN_ACT1_IDS, ...STARTER_KO_IDS],
     starterSeeded: true,
     customVocab: [],
     deletedCustomVocabIds: [],
@@ -142,7 +139,6 @@ function loadLocalState(): PersistedState {
     let savedVocabIds: string[];
     if (Array.isArray(parsed.savedVocabIds)) {
       if (alreadySeeded) {
-        // Người dùng đã được khởi tạo trước đó: tôn trọng cả trường hợp họ chủ động bỏ chọn hết
         savedVocabIds = parsed.savedVocabIds;
       } else {
         const hasSejong1Card = parsed.savedVocabIds.some((id) => id.startsWith('ko_s1_'));
@@ -189,12 +185,10 @@ interface AppContextValue {
   vocabSRS: Record<string, VocabSRSState>;
   savedVocabIds: string[];
   customVocab: VocabItem[];
-  allVocabItems: VocabItem[];
   submissions: PracticeSubmission[];
   daily: DailyProgress;
   activeStudyLang: StudyLanguage;
   setActiveStudyLang: (lang: StudyLanguage) => void;
-  nowTick: number;
   dueVocabCount: number;
   dueVocabByLang: { en: number; ko: number };
   geminiApiKey: string;
@@ -207,7 +201,9 @@ interface AppContextValue {
   signUpCloud: (email: string, password: string, displayName: string) => Promise<{ ok: boolean; message: string }>;
   signOutCloud: () => Promise<void>;
   syncNow: () => Promise<void>;
-  updateProfileSettings: (patch: Partial<Pick<UserProfile, 'displayName' | 'dailyMinutes' | 'targetBand' | 'currentAct'>>) => void;
+  updateProfileSettings: (
+    patch: Partial<Pick<UserProfile, 'displayName' | 'dailyMinutes' | 'targetBand' | 'currentAct'>>
+  ) => void;
   completePlacement: (band: number, skillBands: SkillBands, recommendedAct: ActNumber) => void;
   completeLesson: (
     lessonId: string,
@@ -244,7 +240,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [dueCheckMs, setDueCheckMs] = useState<number>(() => Date.now());
   const [geminiApiKey, setGeminiApiKeyState] = useState<string>(() => getSavedGeminiKey());
   const [cloudUserId, setCloudUserId] = useState<string | null>(null);
   const cloudUserIdRef = useRef<string | null>(null);
@@ -254,7 +250,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const cloudUserEmailRef = useRef<string | null>(null);
   cloudUserEmailRef.current = cloudUserEmail;
 
-  // Khởi tạo mặc định 'local' — chỉ chuyển sang 'synced' sau khi đăng nhập & đồng bộ thành công
   const [syncStatus, setSyncStatus] = useState<'local' | 'syncing' | 'synced' | 'error'>('local');
   const [syncMessage, setSyncMessage] = useState<string>(
     isSupabaseConfigured ? 'Sẵn sàng đăng nhập đồng bộ đám mây' : 'Chế độ Khách (Lưu trên thiết bị)'
@@ -266,6 +261,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const pushBusyRef = useRef(false);
   const queuedPushRef = useRef<{ userId: string; snapshot: PersistedState } | null>(null);
   const pushLoopPromiseRef = useRef<Promise<boolean> | null>(null);
+  const debounceTimerRef = useRef<number | null>(null);
+  const pendingSnapshotRef = useRef<{ userId: string; snapshot: PersistedState } | null>(null);
+  const lastSyncedByUserRef = useRef<{ userId: string; snapshot: PersistedState } | null>(null);
   const legacyProfileSchemaRef = useRef(false);
 
   const commitState = useCallback((next: PersistedState) => {
@@ -282,122 +280,181 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [state]);
 
-  // Cập nhật nowTick mỗi 60 giây để thẻ bấm "Quên" tự hiện lại sau 10 phút
+  const dueVocabByLang = useMemo(
+    () => countDueVocabByLang(state.savedVocabIds, state.vocabSRS, state.customVocab, dueCheckMs),
+    [state.savedVocabIds, state.vocabSRS, state.customVocab, dueCheckMs]
+  );
+  const dueVocabByLangRef = useRef(dueVocabByLang);
+  dueVocabByLangRef.current = dueVocabByLang;
+
+  // Chỉ kích hoạt cập nhật state khi số lượng thẻ đến hạn thực sự thay đổi (chống re-render thừa toàn ứng dụng)
   useEffect(() => {
     const id = window.setInterval(() => {
-      setNowTick(Date.now());
-    }, 60_000);
+      const now = Date.now();
+      const nextCounts = countDueVocabByLang(
+        stateRef.current.savedVocabIds,
+        stateRef.current.vocabSRS,
+        stateRef.current.customVocab,
+        now
+      );
+      if (
+        nextCounts.en !== dueVocabByLangRef.current.en ||
+        nextCounts.ko !== dueVocabByLangRef.current.ko
+      ) {
+        setDueCheckMs(now);
+      }
+    }, 30_000);
     return () => window.clearInterval(id);
   }, []);
 
+  const clearScheduledPush = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    pendingSnapshotRef.current = null;
+  }, []);
+
   const executeSinglePush = useCallback(async (userId: string, snapshot: PersistedState): Promise<boolean> => {
+    if (!isSupabaseConfigured) return false;
+    const supabase = await getSupabaseClient();
     if (!supabase) return false;
+
+    const baseline =
+      lastSyncedByUserRef.current?.userId === userId ? lastSyncedByUserRef.current.snapshot : null;
+    const delta = computeSyncDelta(baseline, snapshot);
+
+    if (!hasAnySyncDelta(delta)) {
+      lastSyncAtRef.current = Date.now();
+      setSyncStatus('synced');
+      setSyncMessage(
+        `Đã đồng bộ lúc ${new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`
+      );
+      return true;
+    }
+
     setSyncStatus('syncing');
     try {
-      const baseProfilePayload = {
-        id: userId,
-        display_name: snapshot.profile.displayName,
-        current_band: snapshot.profile.currentBand,
-        target_band: snapshot.profile.targetBand,
-        daily_minutes: snapshot.profile.dailyMinutes,
-        xp: snapshot.profile.xp,
-        level: snapshot.profile.level,
-        streak_days: snapshot.profile.streakDays,
-        last_study_date: snapshot.profile.lastStudyDate,
-        current_act: snapshot.profile.currentAct,
-        placement_completed: snapshot.profile.placementCompleted,
-        skill_bands: snapshot.profile.skillBands,
-        saved_vocab_ids: snapshot.savedVocabIds,
-        starter_seeded: snapshot.starterSeeded,
-        updated_at: snapshot.updatedAt || new Date().toISOString(),
-      };
+      const tasks: Promise<{ error: { code?: string; message?: string; details?: string } | null }>[] = [];
 
-      let profileRes = legacyProfileSchemaRef.current
-        ? await supabase.from('profiles').upsert(baseProfilePayload)
-        : await supabase.from('profiles').upsert({
-            ...baseProfilePayload,
-            deleted_custom_vocab_ids: snapshot.deletedCustomVocabIds || [],
-            settings_updated_at: snapshot.settingsUpdatedAt || null,
-          });
+      if (delta.profileChanged) {
+        const pushProfile = async () => {
+          const baseProfilePayload = {
+            id: userId,
+            display_name: snapshot.profile.displayName,
+            current_band: snapshot.profile.currentBand,
+            target_band: snapshot.profile.targetBand,
+            daily_minutes: snapshot.profile.dailyMinutes,
+            xp: snapshot.profile.xp,
+            level: snapshot.profile.level,
+            streak_days: snapshot.profile.streakDays,
+            last_study_date: snapshot.profile.lastStudyDate,
+            current_act: snapshot.profile.currentAct,
+            placement_completed: snapshot.profile.placementCompleted,
+            skill_bands: snapshot.profile.skillBands,
+            saved_vocab_ids: snapshot.savedVocabIds,
+            starter_seeded: snapshot.starterSeeded,
+            updated_at: snapshot.updatedAt || new Date().toISOString(),
+          };
 
-      if (profileRes.error && !legacyProfileSchemaRef.current && isMissingProfileColumnError(profileRes.error)) {
-        legacyProfileSchemaRef.current = true;
-        profileRes = await supabase.from('profiles').upsert(baseProfilePayload);
-      }
-      if (profileRes.error) throw profileRes.error;
+          let profileRes = legacyProfileSchemaRef.current
+            ? await supabase.from('profiles').upsert(baseProfilePayload)
+            : await supabase.from('profiles').upsert({
+                ...baseProfilePayload,
+                deleted_custom_vocab_ids: snapshot.deletedCustomVocabIds || [],
+                settings_updated_at: snapshot.settingsUpdatedAt || null,
+              });
 
-      const lessonRows = Object.values(snapshot.lessonProgress).map((l) => ({
-        user_id: userId,
-        lesson_id: l.lessonId,
-        skill: l.skill,
-        score: l.score,
-        completed_at: l.completedAt,
-      }));
-      if (lessonRows.length > 0) {
-        const res = await supabase
-          .from('lesson_progress')
-          .upsert(lessonRows, { onConflict: 'user_id,lesson_id' });
-        if (res.error) throw res.error;
+          if (
+            profileRes.error &&
+            !legacyProfileSchemaRef.current &&
+            isMissingProfileColumnError(profileRes.error)
+          ) {
+            legacyProfileSchemaRef.current = true;
+            profileRes = await supabase.from('profiles').upsert(baseProfilePayload);
+          }
+          return { error: profileRes.error };
+        };
+        tasks.push(pushProfile());
       }
 
-      const vocabRows = Object.values(snapshot.vocabSRS).map((v) => ({
-        user_id: userId,
-        word_id: v.wordId,
-        ease_factor: v.easeFactor,
-        interval_days: v.intervalDays,
-        repetitions: v.repetitions,
-        next_review_at: v.nextReviewAt,
-        last_reviewed_at: v.lastReviewedAt || null,
-      }));
-      if (vocabRows.length > 0) {
-        const res = await supabase
-          .from('vocab_cards')
-          .upsert(vocabRows, { onConflict: 'user_id,word_id' });
-        if (res.error) throw res.error;
-      }
-
-      const customRows = snapshot.customVocab.map((c) => ({
-        user_id: userId,
-        word_id: c.id,
-        lang: c.lang ?? 'en',
-        lesson_num: c.lessonNum ?? null,
-        word: c.word,
-        ipa: c.ipa,
-        romanization: c.romanization ?? null,
-        pos: c.pos,
-        meaning_vi: c.meaningVi,
-        example_en: c.exampleEn,
-        example_vi: c.exampleVi,
-        paraphrases: c.paraphrases,
-        grammar_note_vi: c.grammarNoteVi ?? null,
-        act: c.act,
-        topic: c.topic,
-      }));
-      if (customRows.length > 0) {
-        const res = await supabase
-          .from('custom_vocab')
-          .upsert(customRows, { onConflict: 'user_id,word_id' });
-        if (res.error) throw res.error;
-      }
-
-      const dailyRes = await supabase.from('daily_logs').upsert(
-        {
+      if (delta.changedLessons.length > 0) {
+        const lessonRows = delta.changedLessons.map((l) => ({
           user_id: userId,
-          study_date: snapshot.daily.date,
-          minutes_studied: snapshot.daily.minutesStudied,
-          vocab_reviewed: snapshot.daily.vocabReviewed,
-          lessons_completed: snapshot.daily.lessonsCompleted,
-          completed_quests: snapshot.daily.completedQuests,
-        },
-        { onConflict: 'user_id,study_date' }
-      );
-      if (dailyRes.error) throw dailyRes.error;
+          lesson_id: l.lessonId,
+          skill: l.skill,
+          score: l.score,
+          completed_at: l.completedAt,
+        }));
+        tasks.push(
+          Promise.resolve(
+            supabase.from('lesson_progress').upsert(lessonRows, { onConflict: 'user_id,lesson_id' })
+          )
+        );
+      }
 
-      // Đồng bộ các bài nộp Writing/Speaking (tạo khi offline hoặc khôi phục từ backup) có UUID hợp lệ
-      const submissionRows = snapshot.submissions
-        .filter((s) => isValidUuid(s.id))
-        .slice(0, 30)
-        .map((s) => ({
+      if (delta.changedVocabSRS.length > 0) {
+        const vocabRows = delta.changedVocabSRS.map((v) => ({
+          user_id: userId,
+          word_id: v.wordId,
+          ease_factor: v.easeFactor,
+          interval_days: v.intervalDays,
+          repetitions: v.repetitions,
+          next_review_at: v.nextReviewAt,
+          last_reviewed_at: v.lastReviewedAt || null,
+        }));
+        tasks.push(
+          Promise.resolve(
+            supabase.from('vocab_cards').upsert(vocabRows, { onConflict: 'user_id,word_id' })
+          )
+        );
+      }
+
+      if (delta.changedCustomVocab.length > 0) {
+        const customRows = delta.changedCustomVocab.map((c) => ({
+          user_id: userId,
+          word_id: c.id,
+          lang: c.lang ?? 'en',
+          lesson_num: c.lessonNum ?? null,
+          word: c.word,
+          ipa: c.ipa,
+          romanization: c.romanization ?? null,
+          pos: c.pos,
+          meaning_vi: c.meaningVi,
+          example_en: c.exampleEn,
+          example_vi: c.exampleVi,
+          paraphrases: c.paraphrases,
+          grammar_note_vi: c.grammarNoteVi ?? null,
+          act: c.act,
+          topic: c.topic,
+        }));
+        tasks.push(
+          Promise.resolve(
+            supabase.from('custom_vocab').upsert(customRows, { onConflict: 'user_id,word_id' })
+          )
+        );
+      }
+
+      if (delta.dailyChanged) {
+        tasks.push(
+          Promise.resolve(
+            supabase.from('daily_logs').upsert(
+              {
+                user_id: userId,
+                study_date: snapshot.daily.date,
+                minutes_studied: snapshot.daily.minutesStudied,
+                vocab_reviewed: snapshot.daily.vocabReviewed,
+                lessons_completed: snapshot.daily.lessonsCompleted,
+                completed_quests: snapshot.daily.completedQuests,
+              },
+              { onConflict: 'user_id,study_date' }
+            )
+          )
+        );
+      }
+
+      if (delta.changedSubmissions.length > 0) {
+        const submissionRows = delta.changedSubmissions.map((s) => ({
           id: s.id,
           user_id: userId,
           skill: s.skill,
@@ -408,13 +465,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ai_feedback: s.aiFeedback || null,
           created_at: s.createdAt,
         }));
-      if (submissionRows.length > 0) {
-        const subRes = await supabase
-          .from('practice_submissions')
-          .upsert(submissionRows, { onConflict: 'id' });
-        if (subRes.error) throw subRes.error;
+        tasks.push(
+          Promise.resolve(
+            supabase.from('practice_submissions').upsert(submissionRows, { onConflict: 'id' })
+          )
+        );
       }
 
+      const results = await Promise.all(tasks);
+      for (const res of results) {
+        if (res.error) throw res.error;
+      }
+
+      lastSyncedByUserRef.current = { userId, snapshot };
       lastSyncAtRef.current = Date.now();
       setSyncStatus('synced');
       setSyncMessage(
@@ -433,10 +496,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Hàng đợi tuần tự (coalesce latest snapshot) chống race condition khi nhiều request đẩy lên cloud liên tiếp
-  const pushToCloud = useCallback(
+  // Hàng đợi tuần tự (coalesce latest snapshot) chống race condition khi nhiều đợt đẩy nối tiếp
+  const pushToCloudImmediate = useCallback(
     (userId: string, snapshot: PersistedState): Promise<boolean> => {
-      if (!supabase) return Promise.resolve(false);
+      if (!isSupabaseConfigured) return Promise.resolve(false);
+      clearScheduledPush();
+
       if (pushBusyRef.current) {
         queuedPushRef.current = { userId, snapshot };
         return pushLoopPromiseRef.current ?? Promise.resolve(true);
@@ -466,25 +531,73 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       pushLoopPromiseRef.current = loopPromise;
       return loopPromise;
     },
-    [executeSinglePush]
+    [clearScheduledPush, executeSinglePush]
   );
 
-  // Luồng đồng bộ 2 chiều an toàn: Pull -> Merge thông minh -> Push
+  // Gộp nhịp đẩy 1.2s cho thao tác liên tiếp (như lật chấm SRS nhanh) để tiết kiệm băng thông
+  const schedulePush = useCallback(
+    (userId: string, snapshot: PersistedState) => {
+      if (!isSupabaseConfigured) return;
+      pendingSnapshotRef.current = { userId, snapshot };
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        const pending = pendingSnapshotRef.current;
+        pendingSnapshotRef.current = null;
+        if (pending && cloudUserIdRef.current === pending.userId) {
+          void pushToCloudImmediate(pending.userId, pending.snapshot);
+        }
+      }, PUSH_DEBOUNCE_MS);
+    },
+    [pushToCloudImmediate]
+  );
+
+  const flushPendingPush = useCallback((): Promise<boolean> => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    const pending = pendingSnapshotRef.current;
+    pendingSnapshotRef.current = null;
+    if (pending && cloudUserIdRef.current === pending.userId) {
+      return pushToCloudImmediate(pending.userId, pending.snapshot);
+    }
+    if (pushLoopPromiseRef.current) {
+      return pushLoopPromiseRef.current;
+    }
+    return Promise.resolve(true);
+  }, [pushToCloudImmediate]);
+
+  useEffect(() => {
+    return () => {
+      clearScheduledPush();
+    };
+  }, [clearScheduledPush]);
+
+  // Luồng đồng bộ 2 chiều an toàn: Pull -> Merge thông minh -> Push vi sai
   const syncBidirectional = useCallback(
     async (
       userId: string,
       email: string | null,
       options?: { pushAfterMerge?: boolean; preferCloudSavedVocab?: boolean }
     ) => {
-      if (!supabase || syncInFlightRef.current) return;
+      if (!isSupabaseConfigured || syncInFlightRef.current) return;
       syncInFlightRef.current = true;
       setSyncStatus('syncing');
       setSyncMessage('Đang đồng bộ hai chiều iOS ↔ Windows...');
 
       try {
+        // Hủy timer đang đếm (vì stateRef.current đã chứa thay đổi mới nhất để merge trực tiếp)
+        clearScheduledPush();
         if (pushLoopPromiseRef.current) {
           await pushLoopPromiseRef.current;
         }
+
+        const supabase = await getSupabaseClient();
+        if (!supabase) return;
+
         const today = getTodayStr();
         const [profileRes, lessonsRes, vocabRes, customRes, subsRes, dailyRes] = await Promise.all([
           supabase.from('profiles').select('*').eq('id', userId).maybeSingle(),
@@ -614,6 +727,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             ? cloudProfileData.settings_updated_at
             : undefined;
 
+        // Đặt mốc đối chiếu từ đám mây để bước Push sau Merge chỉ đẩy đúng phần chênh lệch (0 ghi thừa nếu đã khớp)
+        lastSyncedByUserRef.current = cloudProfile
+          ? {
+              userId,
+              snapshot: {
+                profile: {
+                  ...cloudProfile,
+                  id: userId,
+                  email: email || undefined,
+                },
+                lessonProgress: cloudLessons,
+                vocabSRS: cloudVocabSRS,
+                savedVocabIds: cloudSavedIds ?? [],
+                starterSeeded: Boolean(cloudProfileData?.starter_seeded),
+                customVocab: cloudCustomVocab,
+                deletedCustomVocabIds: cloudDeletedCustomIds ?? [],
+                submissions: cloudSubs,
+                daily: cloudDaily ?? createFreshDaily('1970-01-01'),
+                ...(cloudSettingsUpdatedAt ? { settingsUpdatedAt: cloudSettingsUpdatedAt } : {}),
+                ...(cloudProfileData?.updated_at ? { updatedAt: cloudProfileData.updated_at } : {}),
+              },
+            }
+          : null;
+
         const merged = mergePersistedStates(
           localCurrent,
           {
@@ -636,7 +773,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
         );
 
-        // Đảm bảo giữ id/email người dùng đám mây ngay cả khi mới đăng ký chưa có dòng profile
         merged.profile = {
           ...merged.profile,
           id: userId,
@@ -644,9 +780,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         };
 
         commitState(merged);
+        setDueCheckMs(Date.now());
 
         if (options?.pushAfterMerge !== false) {
-          await pushToCloud(userId, merged);
+          await pushToCloudImmediate(userId, merged);
         } else {
           lastSyncAtRef.current = Date.now();
           setSyncStatus('synced');
@@ -666,49 +803,92 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         syncInFlightRef.current = false;
       }
     },
-    [commitState, pushToCloud]
+    [clearScheduledPush, commitState, pushToCloudImmediate]
   );
 
-  // Theo dõi phiên đăng nhập Supabase — chỉ qua onAuthStateChange (tránh gọi trùng với getSession)
+  // Lazy-load Supabase SDK và gắn listener đăng nhập sau khi khung giao diện đầu tiên đã hiển thị
   useEffect(() => {
-    if (!supabase) return;
+    if (!isSupabaseConfigured) return;
 
-    const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
-      const user = session?.user;
-      if (user) {
-        setCloudUserId(user.id);
-        setCloudUserEmail(user.email || null);
+    let cancelled = false;
+    let unsubscribe: (() => void) | null = null;
 
-        // Chỉ đồng bộ khi mới nhận phiên (INITIAL_SESSION / SIGNED_IN) hoặc đổi user
-        if (event === 'INITIAL_SESSION' || event === 'SIGNED_IN' || lastAuthUserRef.current !== user.id) {
-          lastAuthUserRef.current = user.id;
-          void syncBidirectional(user.id, user.email || null, {
-            pushAfterMerge: true,
-            preferCloudSavedVocab: true,
-          });
+    const initAuth = async () => {
+      try {
+        const supabase = await getSupabaseClient();
+        if (cancelled || !supabase) return;
+
+        const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
+          const user = session?.user;
+          if (user) {
+            setCloudUserId(user.id);
+            setCloudUserEmail(user.email || null);
+
+            if (event === 'INITIAL_SESSION' || event === 'SIGNED_IN' || lastAuthUserRef.current !== user.id) {
+              lastAuthUserRef.current = user.id;
+              void syncBidirectional(user.id, user.email || null, {
+                pushAfterMerge: true,
+                preferCloudSavedVocab: true,
+              });
+            }
+          } else {
+            clearScheduledPush();
+            lastSyncedByUserRef.current = null;
+            lastAuthUserRef.current = null;
+            cloudUserIdRef.current = null;
+            cloudUserEmailRef.current = null;
+            setCloudUserId(null);
+            setCloudUserEmail(null);
+            setSyncStatus('local');
+            setSyncMessage('Chế độ Khách (Lưu trên thiết bị)');
+          }
+        });
+
+        unsubscribe = () => {
+          listener.subscription.unsubscribe();
+        };
+      } catch {
+        if (!cancelled) {
+          setSyncStatus('error');
+          setSyncMessage('Không thể khởi tạo kết nối đám mây (đang dùng bản lưu cục bộ)');
         }
-      } else {
-        lastAuthUserRef.current = null;
-        cloudUserIdRef.current = null;
-        cloudUserEmailRef.current = null;
-        setCloudUserId(null);
-        setCloudUserEmail(null);
-        setSyncStatus('local');
-        setSyncMessage('Chế độ Khách (Lưu trên thiết bị)');
       }
-    });
+    };
+
+    const idleWin = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    let idleId: number | null = null;
+    let timerId: number | null = null;
+
+    if (typeof idleWin.requestIdleCallback === 'function') {
+      idleId = idleWin.requestIdleCallback(() => void initAuth(), { timeout: 1200 });
+    } else {
+      timerId = window.setTimeout(() => void initAuth(), 60);
+    }
 
     return () => {
-      listener.subscription.unsubscribe();
+      cancelled = true;
+      if (idleId !== null && typeof idleWin.cancelIdleCallback === 'function') {
+        idleWin.cancelIdleCallback(idleId);
+      }
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+      unsubscribe?.();
     };
-  }, [syncBidirectional]);
+  }, [clearScheduledPush, syncBidirectional]);
 
-  // Tự chuyển ngày mới & kéo tiến độ mới nhất khi mở lại PWA từ chế độ ngủ (iOS) hoặc có mạng lại
+  // Xả ngay hàng đợi đẩy khi ẩn tab / đóng trang; tự chuyển ngày mới & kéo tiến độ khi mở lại PWA
   useEffect(() => {
-    const handleWakeOrOnline = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        void flushPendingPush();
+        return;
+      }
 
-      setNowTick(Date.now());
+      setDueCheckMs(Date.now());
       const today = getTodayStr();
       const rolled = rolloverDailyIfNeeded(stateRef.current, today);
       if (rolled !== stateRef.current) {
@@ -724,13 +904,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
-    document.addEventListener('visibilitychange', handleWakeOrOnline);
-    window.addEventListener('online', handleWakeOrOnline);
-    return () => {
-      document.removeEventListener('visibilitychange', handleWakeOrOnline);
-      window.removeEventListener('online', handleWakeOrOnline);
+    const handlePageHide = () => {
+      void flushPendingPush();
     };
-  }, [commitState, syncBidirectional]);
+
+    const handleOnline = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const uid = cloudUserIdRef.current;
+      if (uid) {
+        void syncBidirectional(uid, cloudUserEmailRef.current, {
+          pushAfterMerge: true,
+          preferCloudSavedVocab: true,
+        });
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('online', handleOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [commitState, flushPendingPush, syncBidirectional]);
 
   const syncNow = useCallback(async () => {
     const uid = cloudUserIdRef.current;
@@ -747,40 +944,71 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const signInCloud = useCallback(async (email: string, password: string) => {
-    if (!supabase) {
-      return { ok: false, message: 'Chưa cấu hình VITE_SUPABASE_URL và VITE_SUPABASE_ANON_KEY trong file .env.' };
+    if (!isSupabaseConfigured) {
+      return {
+        ok: false,
+        message: 'Chưa cấu hình VITE_SUPABASE_URL và VITE_SUPABASE_ANON_KEY trong file .env.',
+      };
     }
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error) return { ok: false, message: error.message };
-    return { ok: true, message: 'Đăng nhập thành công! Đang đồng bộ hai chiều...' };
+    try {
+      const supabase = await getSupabaseClient();
+      if (!supabase) {
+        return { ok: false, message: 'Không thể khởi tạo kết nối Supabase.' };
+      }
+      const { error } = await supabase.auth.signInWithPassword({ email, password });
+      if (error) return { ok: false, message: error.message };
+      return { ok: true, message: 'Đăng nhập thành công! Đang đồng bộ hai chiều...' };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : 'Lỗi kết nối máy chủ đăng nhập.',
+      };
+    }
   }, []);
 
   const signUpCloud = useCallback(async (email: string, password: string, displayName: string) => {
-    if (!supabase) {
+    if (!isSupabaseConfigured) {
       return { ok: false, message: 'Chưa cấu hình Supabase trong file .env.' };
     }
-    const { error } = await supabase.auth.signUp({
-      email,
-      password,
-      options: { data: { display_name: displayName || 'Học Giả Mới' } },
-    });
-    if (error) return { ok: false, message: error.message };
-    return {
-      ok: true,
-      message: 'Tạo tài khoản thành công! Nếu Supabase bật xác thực email, hãy kiểm tra hộp thư để xác nhận.',
-    };
+    try {
+      const supabase = await getSupabaseClient();
+      if (!supabase) {
+        return { ok: false, message: 'Không thể khởi tạo kết nối Supabase.' };
+      }
+      const { error } = await supabase.auth.signUp({
+        email,
+        password,
+        options: { data: { display_name: displayName || 'Học Giả Mới' } },
+      });
+      if (error) return { ok: false, message: error.message };
+      return {
+        ok: true,
+        message:
+          'Tạo tài khoản thành công! Nếu Supabase bật xác thực email, hãy kiểm tra hộp thư để xác nhận.',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : 'Lỗi kết nối máy chủ đăng ký.',
+      };
+    }
   }, []);
 
   const signOutCloud = useCallback(async () => {
+    await flushPendingPush();
+    clearScheduledPush();
     queuedPushRef.current = null;
+    lastSyncedByUserRef.current = null;
     lastAuthUserRef.current = null;
     cloudUserIdRef.current = null;
     cloudUserEmailRef.current = null;
     setCloudUserId(null);
     setCloudUserEmail(null);
-    if (supabase) {
+
+    if (isSupabaseConfigured) {
       try {
-        await supabase.auth.signOut();
+        const supabase = await getSupabaseClient();
+        await supabase?.auth.signOut();
       } catch {
         // Vẫn dọn sạch dữ liệu cục bộ nếu đăng xuất khi mất mạng
       }
@@ -798,10 +1026,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // ignore storage errors
     }
     commitState(getDefaultState());
+    setDueCheckMs(Date.now());
     setActiveStudyLangState('en');
     setSyncStatus('local');
     setSyncMessage('Chế độ Khách (Lưu trên thiết bị)');
-  }, [commitState]);
+  }, [clearScheduledPush, commitState, flushPendingPush]);
 
   const updateProfileSettings = useCallback(
     (patch: Partial<Pick<UserProfile, 'displayName' | 'dailyMinutes' | 'targetBand' | 'currentAct'>>) => {
@@ -815,10 +1044,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
       commitState(next);
       if (cloudUserIdRef.current) {
-        void pushToCloud(cloudUserIdRef.current, next);
+        schedulePush(cloudUserIdRef.current, next);
       }
     },
-    [commitState, pushToCloud]
+    [commitState, schedulePush]
   );
 
   const completePlacement = useCallback(
@@ -846,10 +1075,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
       commitState(next);
       if (cloudUserIdRef.current) {
-        void pushToCloud(cloudUserIdRef.current, next);
+        void pushToCloudImmediate(cloudUserIdRef.current, next);
       }
     },
-    [commitState, pushToCloud]
+    [commitState, pushToCloudImmediate]
   );
 
   const completeLesson = useCallback(
@@ -870,16 +1099,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const shouldUpdateBand = options?.updateBand ?? true;
 
       const nextSkillBands = { ...prev.profile.skillBands };
-      if (shouldUpdateBand && score >= 70) {
-        let bandGain = 0;
-        if (prevBestScore < 70 && score >= 70) bandGain += 0.5;
-        if (prevBestScore < 90 && score >= 90) bandGain += 0.5;
-        if (bandGain > 0) {
-          nextSkillBands[skill] = roundIeltsBand(nextSkillBands[skill] + bandGain);
-        }
+      if (shouldUpdateBand && (skill === 'listening' || skill === 'reading')) {
+        const lessonAct: ActNumber = LESSON_ACT_BY_ID[lessonId] ?? prev.profile.currentAct;
+        nextSkillBands[skill] = computeCappedLessonSkillBand(
+          nextSkillBands[skill],
+          lessonAct,
+          prevBestScore,
+          score
+        );
       }
+
       const avgBand = roundIeltsBand(
-        (nextSkillBands.listening + nextSkillBands.reading + nextSkillBands.writing + nextSkillBands.speaking) / 4
+        (nextSkillBands.listening +
+          nextSkillBands.reading +
+          nextSkillBands.writing +
+          nextSkillBands.speaking) /
+          4
       );
 
       const completedQuestsSet = new Set(prev.daily.completedQuests);
@@ -920,10 +1155,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
       commitState(next);
       if (cloudUserIdRef.current) {
-        void pushToCloud(cloudUserIdRef.current, next);
+        schedulePush(cloudUserIdRef.current, next);
       }
     },
-    [commitState, pushToCloud]
+    [commitState, schedulePush]
   );
 
   const reviewVocabCard = useCallback(
@@ -961,12 +1196,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         },
         updatedAt: new Date().toISOString(),
       };
+      setDueCheckMs(Date.now());
       commitState(next);
       if (cloudUserIdRef.current) {
-        void pushToCloud(cloudUserIdRef.current, next);
+        schedulePush(cloudUserIdRef.current, next);
       }
     },
-    [commitState, pushToCloud]
+    [commitState, schedulePush]
   );
 
   const toggleSavedVocab = useCallback(
@@ -983,12 +1219,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         settingsUpdatedAt: nowIso,
         updatedAt: nowIso,
       };
+      setDueCheckMs(Date.now());
       commitState(next);
       if (cloudUserIdRef.current) {
-        void pushToCloud(cloudUserIdRef.current, next);
+        schedulePush(cloudUserIdRef.current, next);
       }
     },
-    [commitState, pushToCloud]
+    [commitState, schedulePush]
   );
 
   const setBatchSavedVocab = useCallback(
@@ -1007,12 +1244,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         settingsUpdatedAt: nowIso,
         updatedAt: nowIso,
       };
+      setDueCheckMs(Date.now());
       commitState(next);
       if (cloudUserIdRef.current) {
-        void pushToCloud(cloudUserIdRef.current, next);
+        schedulePush(cloudUserIdRef.current, next);
       }
     },
-    [commitState, pushToCloud]
+    [commitState, schedulePush]
   );
 
   const addCustomVocab = useCallback(
@@ -1035,13 +1273,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         settingsUpdatedAt: nowIso,
         updatedAt: nowIso,
       };
+      setDueCheckMs(Date.now());
       commitState(next);
       if (cloudUserIdRef.current) {
-        void pushToCloud(cloudUserIdRef.current, next);
+        schedulePush(cloudUserIdRef.current, next);
       }
       return created;
     },
-    [commitState, pushToCloud]
+    [commitState, schedulePush]
   );
 
   const deleteCustomVocab = useCallback(
@@ -1061,14 +1300,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         settingsUpdatedAt: nowIso,
         updatedAt: nowIso,
       };
+      setDueCheckMs(Date.now());
       commitState(next);
 
       const uid = cloudUserIdRef.current;
-      if (uid && supabase) {
+      if (uid && isSupabaseConfigured) {
+        clearScheduledPush();
         void (async () => {
           if (pushLoopPromiseRef.current) {
             await pushLoopPromiseRef.current;
           }
+          const supabase = await getSupabaseClient();
           if (cloudUserIdRef.current !== uid || !supabase) return;
           const [delCustom, delSrs] = await Promise.all([
             supabase.from('custom_vocab').delete().eq('user_id', uid).eq('word_id', wordId),
@@ -1080,11 +1322,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             setSyncMessage('Không thể xóa thẻ trên đám mây (đã xóa trên máy)');
             return;
           }
-          await pushToCloud(uid, stateRef.current);
+          await pushToCloudImmediate(uid, stateRef.current);
         })();
       }
     },
-    [commitState, pushToCloud]
+    [clearScheduledPush, commitState, pushToCloudImmediate]
   );
 
   const addPracticeSubmission = useCallback(
@@ -1103,7 +1345,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         nextSkillBands[submission.skill] = roundIeltsBand(submission.bandEstimate);
       }
       const avgBand = roundIeltsBand(
-        (nextSkillBands.listening + nextSkillBands.reading + nextSkillBands.writing + nextSkillBands.speaking) / 4
+        (nextSkillBands.listening +
+          nextSkillBands.reading +
+          nextSkillBands.writing +
+          nextSkillBands.speaking) /
+          4
       );
 
       const next: PersistedState = {
@@ -1119,11 +1365,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       commitState(next);
 
       const uid = cloudUserIdRef.current;
-      if (uid && supabase) {
-        void pushToCloud(uid, next);
+      if (uid && isSupabaseConfigured) {
+        void pushToCloudImmediate(uid, next);
       }
     },
-    [commitState, pushToCloud]
+    [commitState, pushToCloudImmediate]
   );
 
   const exportBackupJson = useCallback(() => {
@@ -1139,35 +1385,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           return { ok: false, message: result.message };
         }
         const normalized = rolloverDailyIfNeeded(result.state);
+        lastSyncedByUserRef.current = null;
+        setDueCheckMs(Date.now());
         commitState(normalized);
         if (cloudUserIdRef.current) {
-          void pushToCloud(cloudUserIdRef.current, normalized);
+          void pushToCloudImmediate(cloudUserIdRef.current, normalized);
         }
         return { ok: true, message: 'Khôi phục dữ liệu thành công!' };
       } catch {
         return { ok: false, message: 'Không thể đọc tệp JSON. Vui lòng kiểm tra lại.' };
       }
     },
-    [commitState, pushToCloud]
+    [commitState, pushToCloudImmediate]
   );
-
-  const allVocabItems = useMemo<VocabItem[]>(() => {
-    const enBuiltIn = VOCABULARY_BANK.map((v) => ({ ...v, lang: 'en' as const }));
-    return [...state.customVocab, ...enBuiltIn, ...KOREAN_VOCAB_BANK];
-  }, [state.customVocab]);
-
-  const dueVocabByLang = useMemo(() => {
-    const savedSet = new Set(state.savedVocabIds);
-    let en = 0;
-    let ko = 0;
-    for (const item of allVocabItems) {
-      if (!savedSet.has(item.id)) continue;
-      if (!isCardDue(state.vocabSRS[item.id], nowTick)) continue;
-      if ((item.lang ?? 'en') === 'ko') ko += 1;
-      else en += 1;
-    }
-    return { en, ko };
-  }, [allVocabItems, state.savedVocabIds, state.vocabSRS, nowTick]);
 
   const dueVocabCount = dueVocabByLang.en + dueVocabByLang.ko;
 
@@ -1178,12 +1408,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       vocabSRS: state.vocabSRS,
       savedVocabIds: state.savedVocabIds,
       customVocab: state.customVocab,
-      allVocabItems,
       submissions: state.submissions,
       daily: state.daily,
       activeStudyLang,
       setActiveStudyLang,
-      nowTick,
       dueVocabCount,
       dueVocabByLang,
       geminiApiKey,
@@ -1210,10 +1438,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }),
     [
       state,
-      allVocabItems,
       activeStudyLang,
       setActiveStudyLang,
-      nowTick,
       dueVocabCount,
       dueVocabByLang,
       geminiApiKey,

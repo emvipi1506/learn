@@ -25,13 +25,18 @@ function getPromptText(submission: PracticeSubmission): string | null {
 export function SubmissionDetailModal({ submission, onClose }: SubmissionDetailModalProps) {
   useEffect(() => {
     if (!submission) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, [submission, onClose]);
 
   if (!submission) return null;
@@ -50,6 +55,9 @@ export function SubmissionDetailModal({ submission, onClose }: SubmissionDetailM
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Chi tiết bài nộp Writing và Speaking"
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm"
       onClick={onClose}
     >

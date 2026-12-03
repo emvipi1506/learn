@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   BookmarkCheck,
@@ -55,40 +55,23 @@ export function ReadingPage() {
     completeLesson(lesson.id, 'reading', pct, lesson.xpReward, lesson.readingMinutes);
   };
 
-  const renderInteractiveParagraph = (text: string) => {
-    const tokens = text.split(/(\s+)/);
-    return tokens.map((token, i) => {
-      const match = token.match(/^([^a-zA-Z-]*)([a-zA-Z-]+)([^a-zA-Z-]*)$/);
-      if (match) {
-        const [, leading, core, trailing] = match;
-        const clean = core.toLowerCase();
-        if (clean && lesson.glossary[clean]) {
-          const isSelected = activeWordKey === clean;
-          return (
-            <Fragment key={i}>
-              {leading}
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveWordKey(clean);
-                  speakText(clean, { lang: 'en-GB', rate: 0.9 });
-                }}
-                className={`inline px-0.5 transition cursor-pointer border-b ${
-                  isSelected
-                    ? 'bg-[#C5A059]/30 text-[#F8E9C8] border-[#E2C88D]'
-                    : 'bg-[#C5A059]/10 hover:bg-[#C5A059]/22 text-[#EBD6A7] border-[#C5A059]/55'
-                }`}
-              >
-                {core}
-              </button>
-              {trailing}
-            </Fragment>
-          );
+  // Phân tích sẵn các đoạn văn thành danh sách token theo từng bài đọc để tránh chạy lại regex khi bấm tra từ
+  const tokenizedParagraphs = useMemo(() => {
+    return lesson.paragraphs.map((p) => {
+      const tokens = p.split(/(\s+)/);
+      return tokens.map((token) => {
+        const match = token.match(/^([^a-zA-Z-]*)([a-zA-Z-]+)([^a-zA-Z-]*)$/);
+        if (match) {
+          const [, leading, core, trailing] = match;
+          const clean = core.toLowerCase();
+          if (clean && lesson.glossary[clean]) {
+            return { raw: token, leading, core, trailing, glossaryKey: clean };
+          }
         }
-      }
-      return <Fragment key={i}>{token}</Fragment>;
+        return { raw: token };
+      });
     });
-  };
+  }, [lesson]);
 
   return (
     <div className="space-y-6">
@@ -227,10 +210,36 @@ export function ReadingPage() {
           )}
 
           <div className="space-y-5 text-[15px] sm:text-base leading-[1.9] text-[#ECE6D8]/95">
-            {lesson.paragraphs.map((p, idx) => (
+            {tokenizedParagraphs.map((tokens, idx) => (
               <p key={idx} className="pl-4 border-l border-[#C5A059]/25">
                 <span className="font-fantasy text-xs text-[#C5A059] mr-2.5">§{idx + 1}</span>
-                {renderInteractiveParagraph(p)}
+                {tokens.map((tok, i) => {
+                  if (!tok.glossaryKey) {
+                    return <Fragment key={i}>{tok.raw}</Fragment>;
+                  }
+                  const clean = tok.glossaryKey;
+                  const isSelected = activeWordKey === clean;
+                  return (
+                    <Fragment key={i}>
+                      {tok.leading}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveWordKey(clean);
+                          speakText(clean, { lang: 'en-GB', rate: 0.9 });
+                        }}
+                        className={`inline px-0.5 transition cursor-pointer border-b ${
+                          isSelected
+                            ? 'bg-[#C5A059]/30 text-[#F8E9C8] border-[#E2C88D]'
+                            : 'bg-[#C5A059]/10 hover:bg-[#C5A059]/22 text-[#EBD6A7] border-[#C5A059]/55'
+                        }`}
+                      >
+                        {tok.core}
+                      </button>
+                      {tok.trailing}
+                    </Fragment>
+                  );
+                })}
               </p>
             ))}
           </div>

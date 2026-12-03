@@ -1,4 +1,5 @@
 import type { VocabItem } from '../types';
+import { IE_CROWN_VOCAB_BANK } from './ieCrownVocab';
 
 export const VOCABULARY_BANK: VocabItem[] = [
   // === CHƯƠNG I: NỀN TẢNG CỐT LÕI (0 -> 4.0) ===
@@ -404,4 +405,5 @@ export const VOCABULARY_BANK: VocabItem[] = [
     act: 4,
     topic: 'Tâm lý học',
   },
+  ...IE_CROWN_VOCAB_BANK,
 ];

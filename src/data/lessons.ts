@@ -4,6 +4,12 @@ import type {
   SpeakingLesson,
   WritingLesson,
 } from '../types';
+import {
+  IE_CROWN_LISTENING_LESSONS,
+  IE_CROWN_READING_LESSONS,
+  IE_CROWN_SPEAKING_LESSONS,
+  IE_CROWN_WRITING_LESSONS,
+} from './ieCrownLessons';
 
 export const LISTENING_LESSONS: ListeningLesson[] = [
   {
@@ -48,6 +54,7 @@ export const LISTENING_LESSONS: ListeningLesson[] = [
         type: 'fill',
         prompt: 'Mỗi sáng người nói ôn bao nhiêu từ mới trên điện thoại? (điền 1 số hoặc chữ tiếng Anh)',
         answer: '10',
+        acceptedAnswers: ['10', 'ten', '10 words', 'ten words', '10 new words', 'ten new words'],
         explanationVi: 'Đoạn thứ hai nói "review ten new words on my phone" (10 từ).',
       },
     ],
@@ -103,6 +110,7 @@ export const LISTENING_LESSONS: ListeningLesson[] = [
         type: 'fill',
         prompt: 'Sinh viên được mượn tối đa bao nhiêu quyển sách cùng lúc? (điền số)',
         answer: '8',
+        acceptedAnswers: ['8', 'eight', '8 books', 'eight books'],
         explanationVi: 'Nhân viên nói "borrow up to eight books for three weeks".',
       },
       {
@@ -232,6 +240,7 @@ export const LISTENING_LESSONS: ListeningLesson[] = [
       },
     ],
   },
+  ...IE_CROWN_LISTENING_LESSONS,
 ];
 
 export const READING_LESSONS: ReadingLesson[] = [
@@ -428,6 +437,7 @@ export const READING_LESSONS: ReadingLesson[] = [
       },
     ],
   },
+  ...IE_CROWN_READING_LESSONS,
 ];
 
 export const WRITING_LESSONS: WritingLesson[] = [
@@ -573,6 +583,7 @@ export const WRITING_LESSONS: WritingLesson[] = [
       'Dùng từ nối hợp lý, tránh lặp lại 1 từ quá nhiều lần',
     ],
   },
+  ...IE_CROWN_WRITING_LESSONS,
 ];
 
 export const SPEAKING_LESSONS: SpeakingLesson[] = [
@@ -693,4 +704,5 @@ export const SPEAKING_LESSONS: SpeakingLesson[] = [
       'Nêu 2 chiều vấn đề rồi chốt quan điểm cân bằng rất dễ đạt điểm cao ở tiêu chí Coherence.',
     ],
   },
+  ...IE_CROWN_SPEAKING_LESSONS,
 ];
