@@ -21,6 +21,7 @@ import { useApp } from '../store/AppContext';
 import {
   buildClozeExercise,
   extractYouTubeId,
+  fetchYouTubeMetadataAndCaptions,
   formatSeconds,
   isClozeAnswerMatch,
   parseTranscriptToLines,
@@ -70,7 +71,10 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
   const [newSceneTitle, setNewSceneTitle] = useState('');
   const [newYoutubeUrl, setNewYoutubeUrl] = useState('');
   const [newTranscript, setNewTranscript] = useState('');
+  const [ytFetchLoading, setYtFetchLoading] = useState(false);
+  const [ytFetchNotice, setYtFetchNotice] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [inlineTranscriptDraft, setInlineTranscriptDraft] = useState('');
 
   // Cloze state
   const [clozeInputs, setClozeInputs] = useState<Record<string, string>>({});
@@ -285,6 +289,37 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
     }
   };
 
+  const handleAutoFetchYouTubeCaptions = async () => {
+    setFormError(null);
+    setYtFetchNotice(null);
+    const ytId = extractYouTubeId(newYoutubeUrl);
+    if (!ytId) {
+      setFormError('Vui lòng dán link YouTube hoặc Video ID hợp lệ (11 ký tự) trước.');
+      return;
+    }
+
+    setYtFetchLoading(true);
+    try {
+      const meta = await fetchYouTubeMetadataAndCaptions(newYoutubeUrl);
+      if (meta.title && !newSceneTitle.trim()) {
+        setNewSceneTitle(meta.title);
+      }
+      if (meta.hasCaptions && meta.transcriptText) {
+        setNewTranscript(meta.transcriptText);
+        setYtFetchNotice('Đã kéo phụ đề YouTube thành công! Bạn có thể bấm "Lưu Cutscene" rồi dùng AI phân vai nhân vật.');
+      } else {
+        setYtFetchNotice(
+          meta.message ||
+            'Video này không có phụ đề (CC) công khai hoặc bị YouTube chặn kéo tự động. Bạn vẫn có thể bấm "Lưu Cutscene" để xem video trước hoặc dán transcript / tải file .srt.'
+        );
+      }
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Không thể lấy phụ đề từ YouTube.');
+    } finally {
+      setYtFetchLoading(false);
+    }
+  };
+
   const handleCreateScene = () => {
     setFormError(null);
     const ytId = extractYouTubeId(newYoutubeUrl);
@@ -292,11 +327,7 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
       setFormError('Vui lòng dán link YouTube hoặc Video ID hợp lệ (11 ký tự).');
       return;
     }
-    const parsedLines = parseTranscriptToLines(newTranscript);
-    if (parsedLines.length === 0) {
-      setFormError('Vui lòng dán transcript YouTube hoặc tải file .srt / .vtt.');
-      return;
-    }
+    const parsedLines = newTranscript.trim() ? parseTranscriptToLines(newTranscript) : [];
 
     const created: GameScene = {
       id: `game_custom_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -318,7 +349,28 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
     setNewSceneTitle('');
     setNewYoutubeUrl('');
     setNewTranscript('');
-    setNotice('Đã thêm Cutscene mới! Bấm "Phân Vai & Giải Mã AI" để tự động nhận diện nhân vật & dịch nghĩa.');
+    setYtFetchNotice(null);
+    setNotice(
+      parsedLines.length > 0
+        ? 'Đã thêm Cutscene mới! Bấm "Phân Vai & Giải Mã AI" để tự động nhận diện nhân vật & dịch nghĩa.'
+        : 'Đã lưu Cutscene từ YouTube! Bạn có thể xem video ngay và bổ sung transcript ở khung bên phải.'
+    );
+  };
+
+  const handleSaveInlineTranscript = () => {
+    const parsedLines = parseTranscriptToLines(inlineTranscriptDraft);
+    if (parsedLines.length === 0) return;
+    const updated: GameScene = {
+      ...scene,
+      lines: parsedLines,
+      aiAnalyzed: false,
+      isCustom: true,
+    };
+    const saved = upsertCustomGameScene(updated);
+    setSelectedId(saved.id);
+    setShadowLineId(saved.lines[0]?.id || '');
+    setInlineTranscriptDraft('');
+    setNotice('Đã cập nhật transcript! Bấm "Phân Vai & Giải Mã AI" để tự động nhận diện nhân vật & dịch nghĩa.');
   };
 
   const handleCheckCloze = () => {
@@ -470,18 +522,36 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
 
           <div>
             <label className="block text-[11px] text-[#968D80] mb-1">Link YouTube hoặc Video ID</label>
-            <input
-              value={newYoutubeUrl}
-              onChange={(e) => setNewYoutubeUrl(e.target.value)}
-              placeholder="https://www.youtube.com/watch?v=..."
-              className="w-full bg-[#191613] border border-[#C5A059]/25 px-3 py-2 text-sm text-[#ECE6D8] focus:outline-none focus:border-[#E2C88D]"
-            />
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                value={newYoutubeUrl}
+                onChange={(e) => setNewYoutubeUrl(e.target.value)}
+                placeholder="https://www.youtube.com/watch?v=..."
+                className="flex-1 bg-[#191613] border border-[#C5A059]/25 px-3 py-2 text-sm text-[#ECE6D8] focus:outline-none focus:border-[#E2C88D]"
+              />
+              <button
+                type="button"
+                onClick={handleAutoFetchYouTubeCaptions}
+                disabled={ytFetchLoading}
+                className="px-3.5 py-2 border border-[#C5A059]/45 bg-[#C5A059]/12 text-[#E2C88D] text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:bg-[#C5A059]/20 cursor-pointer disabled:opacity-50 shrink-0"
+              >
+                {ytFetchLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                <span>Tự kéo phụ đề YouTube</span>
+              </button>
+            </div>
           </div>
+
+          {ytFetchNotice && (
+            <p className="text-xs text-[#E2C88D] bg-[#C5A059]/10 border border-[#C5A059]/30 px-3 py-2 flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#C5A059]" />
+              <span>{ytFetchNotice}</span>
+            </p>
+          )}
 
           <div>
             <div className="flex items-center justify-between gap-2 mb-1.5">
               <label className="text-[11px] text-[#968D80]">
-                Dán Transcript YouTube (VD: 0:12 ...) hoặc tải file .SRT / .VTT
+                Dán Transcript YouTube (VD: 0:12 ...) hoặc tải .SRT / .VTT — có thể bỏ trống để lưu xem video trước
               </label>
               <label className="inline-flex items-center gap-1.5 px-2.5 py-1 border border-[#C5A059]/35 bg-[#C5A059]/10 text-[11px] text-[#E2C88D] cursor-pointer hover:bg-[#C5A059]/20">
                 <Upload className="w-3.5 h-3.5" />
@@ -662,6 +732,30 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
           {/* CHẾ ĐỘ 1: MỔ XẺ HỘI THOẠI THEO NHÂN VẬT */}
           {mode === 'cutscene' && (
             <div className="sanctuary-panel p-4 sm:p-5 space-y-2.5 max-h-[65vh] overflow-y-auto">
+              {scene.lines.length === 0 && (
+                <div className="p-4 border border-[#C5A059]/25 bg-[#12100E] space-y-3">
+                  <p className="text-xs text-[#C5A059] font-semibold">
+                    Cutscene này chưa có lời thoại. Bạn có thể dán transcript YouTube hoặc tải file .SRT / .VTT:
+                  </p>
+                  <textarea
+                    rows={5}
+                    value={inlineTranscriptDraft}
+                    onChange={(e) => setInlineTranscriptDraft(e.target.value)}
+                    placeholder="0:12&#10;Arthur: I guess I'm afraid."
+                    className="w-full bg-[#191613] border border-[#C5A059]/25 px-3 py-2 text-xs text-[#ECE6D8] font-mono focus:outline-none focus:border-[#E2C88D]"
+                  />
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={handleSaveInlineTranscript}
+                      disabled={!inlineTranscriptDraft.trim()}
+                      className="btn-brass px-4 py-1.5 text-xs uppercase tracking-wider cursor-pointer disabled:opacity-40"
+                    >
+                      Lưu Transcript
+                    </button>
+                  </div>
+                </div>
+              )}
               {scene.lines.map((line, idx) => {
                 const isActive = idx === activeLineIndex;
                 const isLooping = loopRange?.lineId === line.id;

@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildClozeExercise,
+  cleanSongQueryForLrclib,
   extractYouTubeId,
   formatSeconds,
   isClozeAnswerMatch,
   parseLrcLyrics,
   parseTimestampToSeconds,
   parseTranscriptToLines,
+  splitYouTubeSongTitle,
 } from '../mediaParsers';
 import { BUILTIN_MUSIC_TRACKS } from '../../data/musicSamples';
 import { BUILTIN_GAME_SCENES } from '../../data/gameScenes';
@@ -125,6 +127,15 @@ Sister: There is nothing to be afraid of.
     expect(multiLines[0].speaker).toBe('Arthur');
     expect(multiLines[1].speaker).toBe('Sister');
     expect(multiLines[1].en).toBe('There is nothing to be afraid of.');
+  });
+
+  it('làm sạch và tách tiêu đề YouTube thành tên bài hát & ca sĩ', () => {
+    expect(cleanSongQueryForLrclib('Adele - Someone Like You (Official Music Video)')).toBe(
+      'Adele - Someone Like You'
+    );
+    const split = splitYouTubeSongTitle('OneRepublic - Counting Stars [4K Remastered]', 'OneRepublicVEVO');
+    expect(split.artist).toBe('OneRepublic');
+    expect(split.title).toBe('Counting Stars');
   });
 });
 

@@ -5,7 +5,7 @@ export const BUILTIN_GAME_SCENES: GameScene[] = [
     id: 'game_rdr2_im_afraid',
     gameTitle: 'Red Dead Redemption 2',
     sceneTitle: "Arthur Morgan & Sister Calderón — I'm Afraid",
-    youtubeId: 'YdW5-uJqCVY',
+    youtubeId: 'hAdZPnxINQw',
     genreTag: 'Western Drama · Tâm lý',
     xpReward: 50,
     aiAnalyzed: true,

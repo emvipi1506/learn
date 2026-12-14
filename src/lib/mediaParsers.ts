@@ -298,26 +298,41 @@ export function parseTranscriptToLines(raw: string): GameDialogueLine[] {
 }
 
 /**
- * Tìm lời bài hát có mốc thời gian từ kho LRCLIB miễn phí.
+ * Làm sạch tiêu đề video YouTube để tăng tỷ lệ tìm trúng trên LRCLIB.
  */
-export async function fetchLyricsFromLrclib(
-  query: string,
-  artist?: string
-): Promise<LrclibSearchResult[]> {
-  const q = query.trim();
-  const a = artist?.trim();
-  if (!q && !a) {
-    throw new Error('Vui lòng nhập tên bài hát hoặc ca sĩ để tìm lời.');
-  }
+export function cleanSongQueryForLrclib(raw: string): string {
+  return raw
+    .replace(/\([^)]*(official|video|audio|lyric|lyrics|mv|hd|4k|remaster|live|version)[^)]*\)/gi, ' ')
+    .replace(/\[[^\]]*(official|video|audio|lyric|lyrics|mv|hd|4k|remaster|live|version)[^\]]*\]/gi, ' ')
+    .replace(/\b(official music video|official video|official audio|lyric video|lyrics)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
-  const params = new URLSearchParams();
-  if (q && a) {
-    params.set('track_name', q);
-    params.set('artist_name', a);
-  } else {
-    params.set('q', q || a || '');
+/**
+ * Tách tiêu đề YouTube dạng "Adele - Someone Like You" thành tên ca sĩ & tên bài hát.
+ */
+export function splitYouTubeSongTitle(
+  rawTitle: string,
+  authorName?: string
+): { title: string; artist: string } {
+  const cleaned = cleanSongQueryForLrclib(rawTitle);
+  const dashIdx = cleaned.indexOf(' - ');
+  if (dashIdx > 0) {
+    const artist = cleaned.slice(0, dashIdx).trim();
+    const title = cleaned.slice(dashIdx + 3).trim();
+    if (artist && title) {
+      return { title, artist };
+    }
   }
+  const fallbackArtist = (authorName || '').replace(/\s*-\s*Topic$/i, '').replace(/VEVO$/i, '').trim();
+  return {
+    title: cleaned || rawTitle.trim(),
+    artist: fallbackArtist,
+  };
+}
 
+async function queryLrclibEndpoint(params: URLSearchParams): Promise<LrclibSearchResult[]> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 10000);
   try {
@@ -328,8 +343,48 @@ export async function fetchLyricsFromLrclib(
       throw new Error(`LRCLIB trả về lỗi (${res.status}). Hãy thử lại hoặc dán lời thủ công.`);
     }
     const data = (await res.json()) as LrclibSearchResult[];
-    if (!Array.isArray(data)) return [];
-    // Ưu tiên kết quả có syncedLyrics (mốc thời gian) lên đầu
+    return Array.isArray(data) ? data : [];
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+/**
+ * Tìm lời bài hát có mốc thời gian từ kho LRCLIB miễn phí (hỗ trợ tìm chặt + fallback tìm mờ).
+ */
+export async function fetchLyricsFromLrclib(
+  query: string,
+  artist?: string
+): Promise<LrclibSearchResult[]> {
+  const q = cleanSongQueryForLrclib(query);
+  const a = (artist || '').trim();
+  if (!q && !a) {
+    throw new Error('Vui lòng nhập tên bài hát hoặc ca sĩ để tìm lời.');
+  }
+
+  try {
+    let data: LrclibSearchResult[] = [];
+    if (q && a) {
+      const strictParams = new URLSearchParams();
+      strictParams.set('track_name', q);
+      strictParams.set('artist_name', a);
+      data = await queryLrclibEndpoint(strictParams);
+    }
+
+    // Fallback tìm mờ bằng ?q=... nếu tìm chặt không ra hoặc chỉ có 1 trường
+    if (data.length === 0) {
+      const fuzzyParams = new URLSearchParams();
+      fuzzyParams.set('q', [q, a].filter(Boolean).join(' '));
+      data = await queryLrclibEndpoint(fuzzyParams);
+    }
+
+    // Nếu vẫn rỗng và có cả q + a, thử tìm chỉ theo tên bài hát q
+    if (data.length === 0 && q && a) {
+      const titleOnlyParams = new URLSearchParams();
+      titleOnlyParams.set('q', q);
+      data = await queryLrclibEndpoint(titleOnlyParams);
+    }
+
     return [...data].sort((x, y) => {
       const xHasSync = x.syncedLyrics ? 1 : 0;
       const yHasSync = y.syncedLyrics ? 1 : 0;
@@ -342,9 +397,96 @@ export async function fetchLyricsFromLrclib(
     throw err instanceof Error
       ? err
       : new Error('Không thể kết nối kho lời LRCLIB. Hãy dán lời thủ công.');
-  } finally {
-    clearTimeout(timeoutId);
   }
+}
+
+export interface YouTubeMetadataResult {
+  videoId: string;
+  title: string;
+  authorName: string;
+  lrcText: string;
+  transcriptText: string;
+  hasCaptions: boolean;
+  message?: string;
+}
+
+function formatLrcTimestamp(sec: number): string {
+  const safe = Math.max(0, sec);
+  const mm = Math.floor(safe / 60);
+  const ss = (safe % 60).toFixed(2).padStart(5, '0');
+  return `[${String(mm).padStart(2, '0')}:${ss}]`;
+}
+
+/**
+ * Tự động lấy tiêu đề video & phụ đề (CC) từ YouTube qua /api/youtube-transcript (kèm fallback noembed).
+ */
+export async function fetchYouTubeMetadataAndCaptions(
+  youtubeInput: string
+): Promise<YouTubeMetadataResult> {
+  const videoId = extractYouTubeId(youtubeInput);
+  if (!videoId) {
+    throw new Error('Link YouTube hoặc Video ID (11 ký tự) chưa hợp lệ.');
+  }
+
+  // 1. Thử gọi Vercel Serverless Function /api/youtube-transcript
+  try {
+    const res = await fetch(`/api/youtube-transcript?videoId=${encodeURIComponent(videoId)}`);
+    const contentType = res.headers.get('content-type') || '';
+    if (res.ok && contentType.includes('application/json')) {
+      const json = (await res.json()) as {
+        ok?: boolean;
+        title?: string;
+        authorName?: string;
+        lines?: Array<{ startSec: number; endSec?: number; text: string }>;
+        message?: string;
+      };
+      const lines = Array.isArray(json.lines) ? json.lines : [];
+      const lrcText = lines.map((l) => `${formatLrcTimestamp(l.startSec)} ${l.text}`).join('\n');
+      const transcriptText = lines.map((l) => `${formatSeconds(l.startSec)} ${l.text}`).join('\n');
+      return {
+        videoId,
+        title: (json.title || '').trim(),
+        authorName: (json.authorName || '').trim(),
+        lrcText,
+        transcriptText,
+        hasCaptions: lines.length > 0,
+        message: json.message,
+      };
+    }
+  } catch {
+    // Fallback xuống noembed bên dưới khi chạy local vite dev
+  }
+
+  // 2. Fallback noembed (chỉ lấy tiêu đề + tên kênh, không cần backend)
+  try {
+    const noembedRes = await fetch(
+      `https://noembed.com/embed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}`
+    );
+    if (noembedRes.ok) {
+      const data = (await noembedRes.json()) as { title?: string; author_name?: string };
+      return {
+        videoId,
+        title: typeof data.title === 'string' ? data.title.trim() : '',
+        authorName: typeof data.author_name === 'string' ? data.author_name.trim() : '',
+        lrcText: '',
+        transcriptText: '',
+        hasCaptions: false,
+        message: 'Đã lấy tên video từ YouTube. Hãy bấm Tìm lời / dán transcript hoặc Lưu ngay để xem video trước.',
+      };
+    }
+  } catch {
+    // ignore
+  }
+
+  return {
+    videoId,
+    title: '',
+    authorName: '',
+    lrcText: '',
+    transcriptText: '',
+    hasCaptions: false,
+    message: 'Không tự kéo được phụ đề. Bạn vẫn có thể Lưu ngay để xem video hoặc dán transcript thủ công.',
+  };
 }
 
 const CLOZE_STOPWORDS = new Set([

@@ -21,9 +21,11 @@ import {
   buildClozeExercise,
   extractYouTubeId,
   fetchLyricsFromLrclib,
+  fetchYouTubeMetadataAndCaptions,
   formatSeconds,
   isClozeAnswerMatch,
   parseLrcLyrics,
+  splitYouTubeSongTitle,
   type LrclibSearchResult,
 } from '../lib/mediaParsers';
 import { analyzeMusicLyricsWithGemini } from '../lib/gemini';
@@ -70,9 +72,11 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
   const [newYoutubeUrl, setNewYoutubeUrl] = useState('');
   const [newRawLyrics, setNewRawLyrics] = useState('');
   const [lrclibLoading, setLrclibLoading] = useState(false);
+  const [ytFetchLoading, setYtFetchLoading] = useState(false);
   const [lrclibError, setLrclibError] = useState<string | null>(null);
   const [lrclibResults, setLrclibResults] = useState<LrclibSearchResult[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
+  const [inlineLyricsDraft, setInlineLyricsDraft] = useState('');
 
   // Cloze state
   const [clozeInputs, setClozeInputs] = useState<Record<string, string>>({});
@@ -248,6 +252,68 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
     setLrclibResults([]);
   };
 
+  const handleAutoFetchFromYouTube = async () => {
+    setFormError(null);
+    setLrclibError(null);
+    setLrclibResults([]);
+    const ytId = extractYouTubeId(newYoutubeUrl);
+    if (!ytId) {
+      setFormError('Vui lòng dán link YouTube hoặc Video ID hợp lệ (11 ký tự) trước.');
+      return;
+    }
+
+    setYtFetchLoading(true);
+    try {
+      const meta = await fetchYouTubeMetadataAndCaptions(newYoutubeUrl);
+      let guessedTitle = newTitle.trim();
+      let guessedArtist = newArtist.trim();
+
+      if (meta.title) {
+        const split = splitYouTubeSongTitle(meta.title, meta.authorName);
+        if (!guessedTitle) {
+          guessedTitle = split.title;
+          setNewTitle(split.title);
+        }
+        if (!guessedArtist && split.artist) {
+          guessedArtist = split.artist;
+          setNewArtist(split.artist);
+        }
+      }
+
+      // Thử tìm lời có mốc thời gian trên LRCLIB dựa theo tên bài vừa lấy
+      if (guessedTitle) {
+        try {
+          const results = await fetchLyricsFromLrclib(guessedTitle, guessedArtist);
+          if (results.length > 0) {
+            const best = results.find((r) => r.syncedLyrics) || results[0];
+            if (!newRawLyrics.trim()) {
+              setNewRawLyrics(best.syncedLyrics || best.plainLyrics || '');
+            }
+            if (results.length > 1) {
+              setLrclibResults(results.slice(0, 6));
+            }
+            return;
+          }
+        } catch {
+          // Bỏ qua lỗi LRCLIB để fallback sang phụ đề YouTube (nếu có)
+        }
+      }
+
+      if (meta.hasCaptions && meta.lrcText && !newRawLyrics.trim()) {
+        setNewRawLyrics(meta.lrcText);
+      } else if (!newRawLyrics.trim()) {
+        setLrclibError(
+          meta.message ||
+            'Chưa tìm thấy lời trên LRCLIB. Bạn vẫn có thể bấm "Lưu Bài Hát" để xem video trước hoặc dán lời thủ công.'
+        );
+      }
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Không thể lấy thông tin từ YouTube.');
+    } finally {
+      setYtFetchLoading(false);
+    }
+  };
+
   const handleCreateTrack = () => {
     setFormError(null);
     const ytId = extractYouTubeId(newYoutubeUrl);
@@ -255,11 +321,7 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
       setFormError('Vui lòng dán link YouTube hoặc Video ID hợp lệ (11 ký tự).');
       return;
     }
-    const parsedLines = parseLrcLyrics(newRawLyrics);
-    if (parsedLines.length === 0) {
-      setFormError('Vui lòng tìm lời qua LRCLIB hoặc dán lời bài hát vào ô bên dưới.');
-      return;
-    }
+    const parsedLines = newRawLyrics.trim() ? parseLrcLyrics(newRawLyrics) : [];
     const created: MusicTrack = {
       id: `music_custom_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       title: newTitle.trim() || 'Bài hát mới',
@@ -280,7 +342,26 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
     setNewYoutubeUrl('');
     setNewRawLyrics('');
     setLrclibResults([]);
-    setNotice('Đã thêm bài hát mới! Bạn có thể bấm "Phân Tích AI (1 lần)" để dịch nghĩa & rút trích từ vựng.');
+    setNotice(
+      parsedLines.length > 0
+        ? 'Đã thêm bài hát mới! Bạn có thể bấm "Phân Tích AI (1 lần)" để dịch nghĩa & rút trích từ vựng.'
+        : 'Đã lưu bài hát từ YouTube! Bạn có thể nghe nhạc ngay hoặc dán thêm lời ở khung bên phải.'
+    );
+  };
+
+  const handleSaveInlineLyrics = () => {
+    const parsedLines = parseLrcLyrics(inlineLyricsDraft);
+    if (parsedLines.length === 0) return;
+    const updated: MusicTrack = {
+      ...track,
+      lines: parsedLines,
+      aiAnalyzed: false,
+      isCustom: true,
+    };
+    const saved = upsertCustomMusicTrack(updated);
+    setSelectedId(saved.id);
+    setInlineLyricsDraft('');
+    setNotice('Đã cập nhật lời bài hát! Bạn có thể bấm "Phân Tích AI (1 lần)" để dịch & rút từ vựng.');
   };
 
   const handleCheckCloze = () => {
@@ -405,17 +486,28 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
             <label className="block text-[11px] text-[#968D80] mb-1">
               Link YouTube hoặc Video ID (11 ký tự)
             </label>
-            <input
-              value={newYoutubeUrl}
-              onChange={(e) => setNewYoutubeUrl(e.target.value)}
-              placeholder="https://www.youtube.com/watch?v=..."
-              className="w-full bg-[#191613] border border-[#C5A059]/25 px-3 py-2 text-sm text-[#ECE6D8] focus:outline-none focus:border-[#E2C88D]"
-            />
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                value={newYoutubeUrl}
+                onChange={(e) => setNewYoutubeUrl(e.target.value)}
+                placeholder="https://www.youtube.com/watch?v=..."
+                className="flex-1 bg-[#191613] border border-[#C5A059]/25 px-3 py-2 text-sm text-[#ECE6D8] focus:outline-none focus:border-[#E2C88D]"
+              />
+              <button
+                type="button"
+                onClick={handleAutoFetchFromYouTube}
+                disabled={ytFetchLoading}
+                className="px-3.5 py-2 border border-[#C5A059]/45 bg-[#C5A059]/12 text-[#E2C88D] text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:bg-[#C5A059]/20 cursor-pointer disabled:opacity-50 shrink-0"
+              >
+                {ytFetchLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                <span>Tự lấy tên &amp; lời</span>
+              </button>
+            </div>
           </div>
 
           <div>
             <label className="block text-[11px] text-[#968D80] mb-1">
-              Lời bài hát (hỗ trợ LRC dạng [00:12.34] hoặc dán lời thường)
+              Lời bài hát — tùy chọn (hỗ trợ LRC [00:12.34] hoặc dán lời thường; có thể để trống để lưu video trước)
             </label>
             <textarea
               rows={5}
@@ -583,6 +675,30 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
           {/* CHẾ ĐỘ 1: KARAOKE ĐỒNG BỘ */}
           {mode === 'karaoke' && (
             <div className="sanctuary-panel p-4 sm:p-5 space-y-2.5 max-h-[65vh] overflow-y-auto">
+              {track.lines.length === 0 && (
+                <div className="p-4 border border-[#C5A059]/25 bg-[#12100E] space-y-3">
+                  <p className="text-xs text-[#C5A059] font-semibold">
+                    Bài hát này chưa có lời. Bạn có thể dán lời (LRC hoặc văn bản thường) vào đây:
+                  </p>
+                  <textarea
+                    rows={5}
+                    value={inlineLyricsDraft}
+                    onChange={(e) => setInlineLyricsDraft(e.target.value)}
+                    placeholder="[00:12.00] Dán lời bài hát vào đây..."
+                    className="w-full bg-[#191613] border border-[#C5A059]/25 px-3 py-2 text-xs text-[#ECE6D8] font-mono focus:outline-none focus:border-[#E2C88D]"
+                  />
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={handleSaveInlineLyrics}
+                      disabled={!inlineLyricsDraft.trim()}
+                      className="btn-brass px-4 py-1.5 text-xs uppercase tracking-wider cursor-pointer disabled:opacity-40"
+                    >
+                      Lưu Lời Bài Hát
+                    </button>
+                  </div>
+                </div>
+              )}
               {track.lines.map((line, idx) => {
                 const isActive = idx === activeLineIndex;
                 const isLooping = loopRange?.lineId === line.id;
