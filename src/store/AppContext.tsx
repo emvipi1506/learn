@@ -23,7 +23,9 @@ import { countDueVocabByLang, STARTER_EN_ACT1_IDS, STARTER_KO_IDS } from '../dat
 import type {
   ActNumber,
   DailyProgress,
+  GameScene,
   LessonProgressRecord,
+  MusicTrack,
   PracticeSubmission,
   SkillBands,
   SkillType,
@@ -52,8 +54,16 @@ function isMissingProfileColumnError(err: { code?: string; message?: string; det
   return (
     msg.includes('schema cache') ||
     msg.includes('deleted_custom_vocab_ids') ||
+    msg.includes('deleted_media_ids') ||
     msg.includes('settings_updated_at')
   );
+}
+
+function isMissingMediaTableError(err: { code?: string; message?: string; details?: string } | null): boolean {
+  if (!err) return false;
+  if (err.code === '42P01' || err.code === 'PGRST205') return true;
+  const msg = `${err.message || ''} ${err.details || ''}`.toLowerCase();
+  return msg.includes('user_media_items') && (msg.includes('does not exist') || msg.includes('schema cache') || msg.includes('not found'));
 }
 
 function getDefaultState(): PersistedState {
@@ -167,6 +177,11 @@ function loadLocalState(): PersistedState {
       deletedCustomVocabIds: Array.isArray(parsed.deletedCustomVocabIds)
         ? parsed.deletedCustomVocabIds.filter((id): id is string => typeof id === 'string')
         : [],
+      customMusicTracks: Array.isArray(parsed.customMusicTracks) ? parsed.customMusicTracks : [],
+      customGameScenes: Array.isArray(parsed.customGameScenes) ? parsed.customGameScenes : [],
+      deletedMediaIds: Array.isArray(parsed.deletedMediaIds)
+        ? parsed.deletedMediaIds.filter((id): id is string => typeof id === 'string')
+        : [],
       submissions: Array.isArray(parsed.submissions) ? parsed.submissions : [],
       daily: parsed.daily && typeof parsed.daily.date === 'string' ? parsed.daily : fallback.daily,
       ...(typeof parsed.settingsUpdatedAt === 'string' ? { settingsUpdatedAt: parsed.settingsUpdatedAt } : {}),
@@ -185,6 +200,8 @@ interface AppContextValue {
   vocabSRS: Record<string, VocabSRSState>;
   savedVocabIds: string[];
   customVocab: VocabItem[];
+  customMusicTracks: MusicTrack[];
+  customGameScenes: GameScene[];
   submissions: PracticeSubmission[];
   daily: DailyProgress;
   activeStudyLang: StudyLanguage;
@@ -218,6 +235,11 @@ interface AppContextValue {
   setBatchSavedVocab: (wordIds: string[], save: boolean) => void;
   addCustomVocab: (item: Omit<VocabItem, 'id' | 'isCustom'>) => VocabItem;
   deleteCustomVocab: (wordId: string) => void;
+  upsertCustomMusicTrack: (track: MusicTrack) => MusicTrack;
+  deleteCustomMusicTrack: (trackId: string) => void;
+  upsertCustomGameScene: (scene: GameScene) => GameScene;
+  deleteCustomGameScene: (sceneId: string) => void;
+  awardRealWorldXp: (xpReward: number, studyMinutes?: number) => void;
   addPracticeSubmission: (submission: Omit<PracticeSubmission, 'id' | 'createdAt'>) => void;
   exportBackupJson: () => string;
   importBackupJson: (jsonText: string) => { ok: boolean; message: string };
@@ -265,6 +287,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const pendingSnapshotRef = useRef<{ userId: string; snapshot: PersistedState } | null>(null);
   const lastSyncedByUserRef = useRef<{ userId: string; snapshot: PersistedState } | null>(null);
   const legacyProfileSchemaRef = useRef(false);
+  const legacyMediaTableMissingRef = useRef(false);
 
   const commitState = useCallback((next: PersistedState) => {
     stateRef.current = next;
@@ -362,6 +385,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             : await supabase.from('profiles').upsert({
                 ...baseProfilePayload,
                 deleted_custom_vocab_ids: snapshot.deletedCustomVocabIds || [],
+                deleted_media_ids: snapshot.deletedMediaIds || [],
                 settings_updated_at: snapshot.settingsUpdatedAt || null,
               });
 
@@ -469,6 +493,39 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           Promise.resolve(
             supabase.from('practice_submissions').upsert(submissionRows, { onConflict: 'id' })
           )
+        );
+      }
+
+      if (
+        !legacyMediaTableMissingRef.current &&
+        (delta.changedMusicTracks.length > 0 || delta.changedGameScenes.length > 0)
+      ) {
+        const mediaRows = [
+          ...delta.changedMusicTracks.map((t) => ({
+            user_id: userId,
+            media_id: t.id,
+            kind: 'music',
+            payload: t,
+            updated_at: t.updatedAt || new Date().toISOString(),
+          })),
+          ...delta.changedGameScenes.map((g) => ({
+            user_id: userId,
+            media_id: g.id,
+            kind: 'game',
+            payload: g,
+            updated_at: g.updatedAt || new Date().toISOString(),
+          })),
+        ];
+        tasks.push(
+          Promise.resolve(
+            supabase.from('user_media_items').upsert(mediaRows, { onConflict: 'user_id,media_id' })
+          ).then((res) => {
+            if (res.error && isMissingMediaTableError(res.error)) {
+              legacyMediaTableMissingRef.current = true;
+              return { error: null };
+            }
+            return res;
+          })
         );
       }
 
@@ -599,7 +656,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (!supabase) return;
 
         const today = getTodayStr();
-        const [profileRes, lessonsRes, vocabRes, customRes, subsRes, dailyRes] = await Promise.all([
+        const [profileRes, lessonsRes, vocabRes, customRes, subsRes, dailyRes, mediaRes] = await Promise.all([
           supabase.from('profiles').select('*').eq('id', userId).maybeSingle(),
           supabase.from('lesson_progress').select('*').eq('user_id', userId),
           supabase.from('vocab_cards').select('*').eq('user_id', userId),
@@ -616,10 +673,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             .eq('user_id', userId)
             .eq('study_date', today)
             .maybeSingle(),
+          legacyMediaTableMissingRef.current
+            ? Promise.resolve({ data: [], error: null })
+            : supabase.from('user_media_items').select('*').eq('user_id', userId),
         ]);
 
         for (const res of [profileRes, lessonsRes, vocabRes, customRes, subsRes, dailyRes]) {
           if (res.error) throw res.error;
+        }
+        if (mediaRes.error) {
+          if (isMissingMediaTableError(mediaRes.error)) {
+            legacyMediaTableMissingRef.current = true;
+          } else {
+            throw mediaRes.error;
+          }
         }
 
         if (cloudUserIdRef.current !== userId) {
@@ -722,10 +789,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const cloudDeletedCustomIds = Array.isArray(cloudProfileData?.deleted_custom_vocab_ids)
           ? (cloudProfileData.deleted_custom_vocab_ids as string[])
           : undefined;
+        const cloudDeletedMediaIds = Array.isArray(cloudProfileData?.deleted_media_ids)
+          ? (cloudProfileData.deleted_media_ids as string[])
+          : undefined;
         const cloudSettingsUpdatedAt =
           typeof cloudProfileData?.settings_updated_at === 'string'
             ? cloudProfileData.settings_updated_at
             : undefined;
+
+        const cloudMusicTracks: MusicTrack[] = [];
+        const cloudGameScenes: GameScene[] = [];
+        for (const row of (mediaRes.data || []) as Array<{ kind?: string; payload?: unknown; updated_at?: string }>) {
+          if (!row?.payload || typeof row.payload !== 'object') continue;
+          if (row.kind === 'music') {
+            cloudMusicTracks.push({ ...(row.payload as MusicTrack), isCustom: true });
+          } else if (row.kind === 'game') {
+            cloudGameScenes.push({ ...(row.payload as GameScene), isCustom: true });
+          }
+        }
 
         // Đặt mốc đối chiếu từ đám mây để bước Push sau Merge chỉ đẩy đúng phần chênh lệch (0 ghi thừa nếu đã khớp)
         lastSyncedByUserRef.current = cloudProfile
@@ -743,6 +824,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 starterSeeded: Boolean(cloudProfileData?.starter_seeded),
                 customVocab: cloudCustomVocab,
                 deletedCustomVocabIds: cloudDeletedCustomIds ?? [],
+                ...(cloudMusicTracks.length > 0 ? { customMusicTracks: cloudMusicTracks } : {}),
+                ...(cloudGameScenes.length > 0 ? { customGameScenes: cloudGameScenes } : {}),
+                ...(cloudDeletedMediaIds && cloudDeletedMediaIds.length > 0
+                  ? { deletedMediaIds: cloudDeletedMediaIds }
+                  : {}),
                 submissions: cloudSubs,
                 daily: cloudDaily ?? createFreshDaily('1970-01-01'),
                 ...(cloudSettingsUpdatedAt ? { settingsUpdatedAt: cloudSettingsUpdatedAt } : {}),
@@ -761,6 +847,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             starterSeeded: Boolean(cloudProfileData?.starter_seeded),
             customVocab: cloudCustomVocab,
             deletedCustomVocabIds: cloudDeletedCustomIds,
+            customMusicTracks: cloudMusicTracks,
+            customGameScenes: cloudGameScenes,
+            deletedMediaIds: cloudDeletedMediaIds,
             submissions: cloudSubs,
             daily: cloudDaily,
             settingsUpdatedAt: cloudSettingsUpdatedAt,
@@ -1372,6 +1461,137 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [commitState, pushToCloudImmediate]
   );
 
+  const upsertCustomMusicTrack = useCallback(
+    (track: MusicTrack): MusicTrack => {
+      const nowIso = new Date().toISOString();
+      const saved: MusicTrack = { ...track, isCustom: true, updatedAt: nowIso };
+      const prev = stateRef.current;
+      const existing = prev.customMusicTracks || [];
+      const nextTracks = [saved, ...existing.filter((t) => t.id !== saved.id)];
+      const next: PersistedState = {
+        ...prev,
+        customMusicTracks: nextTracks,
+        deletedMediaIds: (prev.deletedMediaIds || []).filter((id) => id !== saved.id),
+        updatedAt: nowIso,
+      };
+      commitState(next);
+      if (cloudUserIdRef.current) {
+        schedulePush(cloudUserIdRef.current, next);
+      }
+      return saved;
+    },
+    [commitState, schedulePush]
+  );
+
+  const deleteCustomMusicTrack = useCallback(
+    (trackId: string) => {
+      const nowIso = new Date().toISOString();
+      const prev = stateRef.current;
+      const next: PersistedState = {
+        ...prev,
+        customMusicTracks: (prev.customMusicTracks || []).filter((t) => t.id !== trackId),
+        deletedMediaIds: Array.from(new Set([...(prev.deletedMediaIds || []), trackId])).slice(-200),
+        updatedAt: nowIso,
+      };
+      commitState(next);
+      const uid = cloudUserIdRef.current;
+      if (uid && isSupabaseConfigured && !legacyMediaTableMissingRef.current) {
+        void (async () => {
+          const supabase = await getSupabaseClient();
+          if (cloudUserIdRef.current !== uid || !supabase) return;
+          const delRes = await supabase.from('user_media_items').delete().eq('user_id', uid).eq('media_id', trackId);
+          if (delRes.error && isMissingMediaTableError(delRes.error)) {
+            legacyMediaTableMissingRef.current = true;
+          }
+          await pushToCloudImmediate(uid, stateRef.current);
+        })();
+      }
+    },
+    [commitState, pushToCloudImmediate]
+  );
+
+  const upsertCustomGameScene = useCallback(
+    (scene: GameScene): GameScene => {
+      const nowIso = new Date().toISOString();
+      const saved: GameScene = { ...scene, isCustom: true, updatedAt: nowIso };
+      const prev = stateRef.current;
+      const existing = prev.customGameScenes || [];
+      const nextScenes = [saved, ...existing.filter((s) => s.id !== saved.id)];
+      const next: PersistedState = {
+        ...prev,
+        customGameScenes: nextScenes,
+        deletedMediaIds: (prev.deletedMediaIds || []).filter((id) => id !== saved.id),
+        updatedAt: nowIso,
+      };
+      commitState(next);
+      if (cloudUserIdRef.current) {
+        schedulePush(cloudUserIdRef.current, next);
+      }
+      return saved;
+    },
+    [commitState, schedulePush]
+  );
+
+  const deleteCustomGameScene = useCallback(
+    (sceneId: string) => {
+      const nowIso = new Date().toISOString();
+      const prev = stateRef.current;
+      const next: PersistedState = {
+        ...prev,
+        customGameScenes: (prev.customGameScenes || []).filter((s) => s.id !== sceneId),
+        deletedMediaIds: Array.from(new Set([...(prev.deletedMediaIds || []), sceneId])).slice(-200),
+        updatedAt: nowIso,
+      };
+      commitState(next);
+      const uid = cloudUserIdRef.current;
+      if (uid && isSupabaseConfigured && !legacyMediaTableMissingRef.current) {
+        void (async () => {
+          const supabase = await getSupabaseClient();
+          if (cloudUserIdRef.current !== uid || !supabase) return;
+          const delRes = await supabase.from('user_media_items').delete().eq('user_id', uid).eq('media_id', sceneId);
+          if (delRes.error && isMissingMediaTableError(delRes.error)) {
+            legacyMediaTableMissingRef.current = true;
+          }
+          await pushToCloudImmediate(uid, stateRef.current);
+        })();
+      }
+    },
+    [commitState, pushToCloudImmediate]
+  );
+
+  /**
+   * Cộng XP, duy trì chuỗi ngày, thời gian học và Daily Quests cho Thực Chiến Đời Thực (Âm Nhạc / Game AAA)
+   * mà KHÔNG làm thay đổi ước lượng Band IELTS (`skillBands`, `currentBand`).
+   */
+  const awardRealWorldXp = useCallback(
+    (xpReward: number, studyMinutes = 10) => {
+      const today = getTodayStr();
+      const prev = rolloverDailyIfNeeded(stateRef.current, today);
+      const completedQuestsSet = new Set(prev.daily.completedQuests);
+      completedQuestsSet.add('quest_lesson');
+      const nextCompletedQuests = Array.from(completedQuestsSet);
+      const questBonusXp = computeNewlyCompletedQuestXp(prev.daily.completedQuests, nextCompletedQuests);
+
+      const nextProfile = applyXpGain(prev.profile, Math.max(0, xpReward) + questBonusXp, today);
+      const next: PersistedState = {
+        ...prev,
+        profile: nextProfile,
+        daily: {
+          ...prev.daily,
+          minutesStudied: prev.daily.minutesStudied + Math.max(1, studyMinutes),
+          lessonsCompleted: prev.daily.lessonsCompleted + 1,
+          completedQuests: nextCompletedQuests,
+        },
+        updatedAt: new Date().toISOString(),
+      };
+      commitState(next);
+      if (cloudUserIdRef.current) {
+        schedulePush(cloudUserIdRef.current, next);
+      }
+    },
+    [commitState, schedulePush]
+  );
+
   const exportBackupJson = useCallback(() => {
     return JSON.stringify(stateRef.current, null, 2);
   }, []);
@@ -1408,6 +1628,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       vocabSRS: state.vocabSRS,
       savedVocabIds: state.savedVocabIds,
       customVocab: state.customVocab,
+      customMusicTracks: state.customMusicTracks || [],
+      customGameScenes: state.customGameScenes || [],
       submissions: state.submissions,
       daily: state.daily,
       activeStudyLang,
@@ -1432,6 +1654,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setBatchSavedVocab,
       addCustomVocab,
       deleteCustomVocab,
+      upsertCustomMusicTrack,
+      deleteCustomMusicTrack,
+      upsertCustomGameScene,
+      deleteCustomGameScene,
+      awardRealWorldXp,
       addPracticeSubmission,
       exportBackupJson,
       importBackupJson,
@@ -1459,6 +1686,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setBatchSavedVocab,
       addCustomVocab,
       deleteCustomVocab,
+      upsertCustomMusicTrack,
+      deleteCustomMusicTrack,
+      upsertCustomGameScene,
+      deleteCustomGameScene,
+      awardRealWorldXp,
       addPracticeSubmission,
       exportBackupJson,
       importBackupJson,

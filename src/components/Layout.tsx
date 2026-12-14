@@ -6,10 +6,12 @@ import {
   Compass,
   Feather,
   Flame,
+  Gamepad2,
   Headphones,
   LayoutDashboard,
   Layers,
   Mic,
+  Music,
   Settings,
   X,
 } from 'lucide-react';
@@ -29,7 +31,7 @@ const NAV_ITEMS: {
   label: string;
   roman?: string;
   icon: React.ComponentType<{ className?: string }>;
-  group: 'main' | 'skills' | 'tools';
+  group: 'main' | 'skills' | 'realworld' | 'tools';
 }[] = [
   { id: 'dashboard', label: 'Sảnh Chính', icon: LayoutDashboard, group: 'main' },
   { id: 'roadmap', label: 'Lộ Trình 0 → 6.5', icon: Compass, group: 'main' },
@@ -37,6 +39,8 @@ const NAV_ITEMS: {
   { id: 'reading', label: 'Reading', roman: 'II', icon: BookOpen, group: 'skills' },
   { id: 'writing', label: 'Writing', roman: 'III', icon: Feather, group: 'skills' },
   { id: 'speaking', label: 'Speaking', roman: 'IV', icon: Mic, group: 'skills' },
+  { id: 'music', label: 'Âm Nhạc', icon: Music, group: 'realworld' },
+  { id: 'games', label: 'Game AAA', icon: Gamepad2, group: 'realworld' },
   { id: 'vocab', label: 'Sổ Từ Vựng SRS', icon: Layers, group: 'tools' },
   { id: 'settings', label: 'Tài Khoản & AI', icon: Settings, group: 'tools' },
 ];
@@ -67,7 +71,9 @@ export function Layout({ activeTab, onSelectTab, children }: LayoutProps) {
     activeTab === 'listening' ||
     activeTab === 'reading' ||
     activeTab === 'writing' ||
-    activeTab === 'speaking';
+    activeTab === 'speaking' ||
+    activeTab === 'music' ||
+    activeTab === 'games';
 
   const handleMobileNav = (tab: NavTab) => {
     setSkillSheetOpen(false);
@@ -136,6 +142,7 @@ export function Layout({ activeTab, onSelectTab, children }: LayoutProps) {
           {[
             { key: 'main' as const, label: 'Hành Trình' },
             { key: 'skills' as const, label: 'Tứ Điện Kỹ Năng' },
+            { key: 'realworld' as const, label: 'Thực Chiến Đời Thực' },
             { key: 'tools' as const, label: 'Kho Tàng' },
           ].map((section) => (
             <div key={section.key}>
@@ -275,7 +282,7 @@ export function Layout({ activeTab, onSelectTab, children }: LayoutProps) {
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-2.5 mb-2">
+            <div className="grid grid-cols-2 gap-2.5 mb-4">
               {[
                 { id: 'listening' as NavTab, roman: 'I', name: 'Listening', vi: 'Nghe hiểu & Chép', icon: Headphones },
                 { id: 'reading' as NavTab, roman: 'II', name: 'Reading', vi: 'Đọc hiểu học thuật', icon: BookOpen },
@@ -303,6 +310,39 @@ export function Layout({ activeTab, onSelectTab, children }: LayoutProps) {
                   </button>
                 );
               })}
+            </div>
+
+            {/* Tầng 2: Thực Chiến Đời Thực */}
+            <div className="pt-3 border-t border-[#C5A059]/15">
+              <p className="font-fantasy text-xs tracking-[0.18em] uppercase text-[#C5A059] mb-2.5">
+                ◆ Thực Chiến Đời Thực
+              </p>
+              <div className="grid grid-cols-2 gap-2.5">
+                {[
+                  { id: 'music' as NavTab, name: 'Âm Nhạc', vi: 'Karaoke & Slang', icon: Music },
+                  { id: 'games' as NavTab, name: 'Game AAA', vi: 'Cutscene & Shadowing', icon: Gamepad2 },
+                ].map((item) => {
+                  const Icon = item.icon;
+                  const active = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      onClick={() => handleMobileNav(item.id)}
+                      className={`p-3 text-left border transition ${
+                        active
+                          ? 'bg-[#C5A059]/15 border-[#E2C88D]'
+                          : 'bg-[#151310] border-[#C5A059]/20 active:bg-[#1E1A15]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <Icon className="w-4 h-4 text-[#C5A059]" />
+                        <p className="font-crest text-sm text-[#ECE6D8]">{item.name}</p>
+                      </div>
+                      <p className="text-[11px] text-[#968D80] mt-1">{item.vi}</p>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
         </div>

@@ -38,6 +38,8 @@ alter table public.profiles
 alter table public.profiles
   add column if not exists deleted_custom_vocab_ids jsonb not null default '[]'::jsonb;
 alter table public.profiles
+  add column if not exists deleted_media_ids jsonb not null default '[]'::jsonb;
+alter table public.profiles
   add column if not exists settings_updated_at timestamptz;
 
 -- 2. Bảng tiến độ bài học theo 4 kỹ năng
@@ -114,6 +116,17 @@ create table if not exists public.daily_logs (
   unique (user_id, study_date)
 );
 
+-- 7. Bảng bài hát & cutscene Game AAA tự thêm (kèm cache phân tích AI)
+create table if not exists public.user_media_items (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  media_id text not null,
+  kind text not null check (kind in ('music', 'game')),
+  payload jsonb not null,
+  updated_at timestamptz not null default now(),
+  unique (user_id, media_id)
+);
+
 -- ============================================================================
 -- Bật Row Level Security (RLS) — Mỗi người dùng chỉ đọc/ghi dữ liệu của chính mình
 -- ============================================================================
@@ -123,6 +136,7 @@ alter table public.vocab_cards enable row level security;
 alter table public.custom_vocab enable row level security;
 alter table public.practice_submissions enable row level security;
 alter table public.daily_logs enable row level security;
+alter table public.user_media_items enable row level security;
 
 -- Chính sách cho profiles
 drop policy if exists "Users manage own profile" on public.profiles;
@@ -152,6 +166,11 @@ create policy "Users manage own practice_submissions" on public.practice_submiss
 -- Chính sách cho daily_logs
 drop policy if exists "Users manage own daily_logs" on public.daily_logs;
 create policy "Users manage own daily_logs" on public.daily_logs
+  for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+-- Chính sách cho user_media_items
+drop policy if exists "Users manage own user_media_items" on public.user_media_items;
+create policy "Users manage own user_media_items" on public.user_media_items
   for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 
 -- Trigger tự tạo hồ sơ khi người dùng đăng ký tài khoản mới

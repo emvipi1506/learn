@@ -3,7 +3,9 @@
 
 import { isValidUuid, type PersistedState } from './syncMerge';
 import type {
+  GameScene,
   LessonProgressRecord,
+  MusicTrack,
   PracticeSubmission,
   VocabItem,
   VocabSRSState,
@@ -14,6 +16,8 @@ export interface SyncDelta {
   changedLessons: LessonProgressRecord[];
   changedVocabSRS: VocabSRSState[];
   changedCustomVocab: VocabItem[];
+  changedMusicTracks: MusicTrack[];
+  changedGameScenes: GameScene[];
   dailyChanged: boolean;
   changedSubmissions: PracticeSubmission[];
 }
@@ -49,7 +53,8 @@ function isSameProfilePayload(base: PersistedState, next: PersistedState): boole
     base.starterSeeded === next.starterSeeded &&
     (base.settingsUpdatedAt ?? '') === (next.settingsUpdatedAt ?? '') &&
     sameStringArray(base.savedVocabIds, next.savedVocabIds) &&
-    sameStringArray(base.deletedCustomVocabIds, next.deletedCustomVocabIds)
+    sameStringArray(base.deletedCustomVocabIds, next.deletedCustomVocabIds) &&
+    sameStringArray(base.deletedMediaIds, next.deletedMediaIds)
   );
 }
 
@@ -117,6 +122,8 @@ export function computeSyncDelta(base: PersistedState | null, next: PersistedSta
       changedLessons: Object.values(next.lessonProgress),
       changedVocabSRS: Object.values(next.vocabSRS),
       changedCustomVocab: next.customVocab,
+      changedMusicTracks: next.customMusicTracks || [],
+      changedGameScenes: next.customGameScenes || [],
       dailyChanged: true,
       changedSubmissions: validNextSubmissions,
     };
@@ -147,6 +154,30 @@ export function computeSyncDelta(base: PersistedState | null, next: PersistedSta
     }
   }
 
+  const baseMusicById = new Map<string, MusicTrack>();
+  for (const item of base.customMusicTracks || []) {
+    baseMusicById.set(item.id, item);
+  }
+  const changedMusicTracks: MusicTrack[] = [];
+  for (const item of next.customMusicTracks || []) {
+    const prev = baseMusicById.get(item.id);
+    if (!prev || (prev.updatedAt ?? '') !== (item.updatedAt ?? '') || prev.lines.length !== item.lines.length) {
+      changedMusicTracks.push(item);
+    }
+  }
+
+  const baseGameById = new Map<string, GameScene>();
+  for (const item of base.customGameScenes || []) {
+    baseGameById.set(item.id, item);
+  }
+  const changedGameScenes: GameScene[] = [];
+  for (const item of next.customGameScenes || []) {
+    const prev = baseGameById.get(item.id);
+    if (!prev || (prev.updatedAt ?? '') !== (item.updatedAt ?? '') || prev.lines.length !== item.lines.length) {
+      changedGameScenes.push(item);
+    }
+  }
+
   const baseSubmissionIds = new Set(base.submissions.map((s) => s.id));
   const changedSubmissions = validNextSubmissions.filter((s) => !baseSubmissionIds.has(s.id));
 
@@ -155,6 +186,8 @@ export function computeSyncDelta(base: PersistedState | null, next: PersistedSta
     changedLessons.length > 0 ||
     changedVocabSRS.length > 0 ||
     changedCustomVocab.length > 0 ||
+    changedMusicTracks.length > 0 ||
+    changedGameScenes.length > 0 ||
     changedSubmissions.length > 0 ||
     dailyChanged;
 
@@ -165,6 +198,8 @@ export function computeSyncDelta(base: PersistedState | null, next: PersistedSta
     changedLessons,
     changedVocabSRS,
     changedCustomVocab,
+    changedMusicTracks,
+    changedGameScenes,
     dailyChanged,
     changedSubmissions,
   };
@@ -176,6 +211,8 @@ export function hasAnySyncDelta(delta: SyncDelta): boolean {
     delta.changedLessons.length > 0 ||
     delta.changedVocabSRS.length > 0 ||
     delta.changedCustomVocab.length > 0 ||
+    delta.changedMusicTracks.length > 0 ||
+    delta.changedGameScenes.length > 0 ||
     delta.dailyChanged ||
     delta.changedSubmissions.length > 0
   );

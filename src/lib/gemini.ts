@@ -1,4 +1,10 @@
-import type { AIFeedbackResult } from '../types';
+import type {
+  AIFeedbackResult,
+  GameDialogueLine,
+  MediaVocabEntry,
+  MusicLine,
+  ShadowingFeedbackResult,
+} from '../types';
 
 const GEMINI_KEY_STORAGE = 'grimoire_gemini_api_key';
 const GEMINI_ENDPOINT =
@@ -376,4 +382,270 @@ ${userResponse}
   }
 
   return parseAndNormalizeGeminiFeedback(rawText);
+}
+
+function normalizeMediaVocabList(rawVocab: unknown, prefix: string): MediaVocabEntry[] {
+  if (!Array.isArray(rawVocab)) return [];
+  const result: MediaVocabEntry[] = [];
+  for (let i = 0; i < rawVocab.length; i++) {
+    const item = rawVocab[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const v = item as Record<string, unknown>;
+    const word = typeof v.word === 'string' ? v.word.trim() : '';
+    const meaningVi = typeof v.meaningVi === 'string' ? v.meaningVi.trim() : '';
+    if (!word || !meaningVi) continue;
+    result.push({
+      id: `${prefix}_v_${i + 1}`,
+      word,
+      ipa: typeof v.ipa === 'string' ? v.ipa.trim() : '',
+      pos: typeof v.pos === 'string' && v.pos.trim() ? v.pos.trim() : 'cụm từ',
+      meaningVi,
+      exampleEn: typeof v.exampleEn === 'string' && v.exampleEn.trim() ? v.exampleEn.trim() : word,
+      exampleVi: typeof v.exampleVi === 'string' && v.exampleVi.trim() ? v.exampleVi.trim() : meaningVi,
+      ...(typeof v.noteVi === 'string' && v.noteVi.trim() ? { noteVi: v.noteVi.trim() } : {}),
+    });
+  }
+  return result;
+}
+
+/**
+ * Phân tích lời bài hát bằng Gemini AI (dịch tiếng Việt, giải thích slang/idiom, rút trích từ vựng) — chỉ gọi 1 lần rồi lưu cache.
+ */
+export async function analyzeMusicLyricsWithGemini(params: {
+  apiKey: string;
+  title: string;
+  artist: string;
+  lines: MusicLine[];
+}): Promise<{ lines: MusicLine[]; vocab: MediaVocabEntry[] }> {
+  const { apiKey, title, artist, lines } = params;
+  const targetLines = lines.slice(0, 65);
+  const numbered = targetLines.map((l, idx) => `${idx}: ${l.en}`).join('\n');
+
+  const prompt = `Bạn là giáo viên tiếng Anh am hiểu âm nhạc US-UK, tiếng lóng (slang) và thành ngữ (idiom), đang dạy học viên Việt Nam.
+Bài hát: "${title}" — ${artist || 'Unknown'}
+
+Hãy dịch từng câu hát sang tiếng Việt tự nhiên, giải thích ngắn gọn slang/idiom/ngữ pháp (nếu có), và rút trích 6–10 từ vựng/idiom/slang đáng học nhất từ bài.
+TRẢ VỀ DUY NHẤT 1 JSON HỢP LỆ (không kèm markdown):
+{
+  "lines": [
+    { "index": 0, "vi": "Bản dịch tiếng Việt mượt mà", "slangNoteVi": "Giải thích ngắn slang/idiom/ngữ pháp nếu câu có điểm đáng chú ý, hoặc để trống" }
+  ],
+  "vocab": [
+    {
+      "word": "từ hoặc cụm từ",
+      "ipa": "/phiên âm/",
+      "pos": "idiom | slang | cụm động từ | danh từ | động từ | tính từ",
+      "meaningVi": "Nghĩa tiếng Việt",
+      "exampleEn": "Câu hát hoặc ví dụ ngắn bằng tiếng Anh",
+      "exampleVi": "Nghĩa tiếng Việt của câu ví dụ",
+      "noteVi": "Ghi chú sắc thái sử dụng (tùy chọn)"
+    }
+  ]
+}
+
+Lời bài hát:
+${numbered}`;
+
+  const rawText = await callGeminiGenerateContent({
+    apiKey,
+    parts: [{ text: prompt }],
+    temperature: 0.3,
+    responseMimeType: 'application/json',
+    timeoutMs: GEMINI_AUDIO_TIMEOUT_MS,
+  });
+
+  const parsed = JSON.parse(extractJsonObject(rawText)) as {
+    lines?: Array<{ index?: number; vi?: string; slangNoteVi?: string }>;
+    vocab?: unknown;
+  };
+
+  const mapByIdx = new Map<number, { vi?: string; slangNoteVi?: string }>();
+  if (Array.isArray(parsed.lines)) {
+    for (const item of parsed.lines) {
+      if (typeof item?.index === 'number') {
+        mapByIdx.set(item.index, {
+          vi: typeof item.vi === 'string' ? item.vi.trim() : undefined,
+          slangNoteVi: typeof item.slangNoteVi === 'string' ? item.slangNoteVi.trim() : undefined,
+        });
+      }
+    }
+  }
+
+  const enrichedLines = lines.map((line, idx) => {
+    const info = mapByIdx.get(idx);
+    if (!info) return line;
+    return {
+      ...line,
+      ...(info.vi ? { vi: info.vi } : {}),
+      ...(info.slangNoteVi ? { slangNoteVi: info.slangNoteVi } : {}),
+    };
+  });
+
+  return {
+    lines: enrichedLines,
+    vocab: normalizeMediaVocabList(parsed.vocab, 'music'),
+  };
+}
+
+/**
+ * Phân tích hội thoại Cutscene Game AAA bằng Gemini AI (tự phân vai nhân vật, dịch sắc thái, giải thích slang, rút trích cụm giao tiếp).
+ */
+export async function analyzeGameDialogueWithGemini(params: {
+  apiKey: string;
+  gameTitle: string;
+  sceneTitle: string;
+  lines: GameDialogueLine[];
+}): Promise<{ lines: GameDialogueLine[]; vocab: MediaVocabEntry[] }> {
+  const { apiKey, gameTitle, sceneTitle, lines } = params;
+  const targetLines = lines.slice(0, 65);
+  const numbered = targetLines
+    .map((l, idx) => `${idx}: [${l.speaker}] ${l.en}`)
+    .join('\n');
+
+  const prompt = `Bạn là chuyên gia tiếng Anh giao tiếp bản xứ và am hiểu cốt truyện Game AAA.
+Game: "${gameTitle}" — Phân cảnh: "${sceneTitle}"
+
+Hãy:
+1) Tự động nhận diện và chuẩn hóa tên nhân vật nói cho từng dòng (nếu dòng đang ghi "Nhân vật", hãy suy luận tên nhân vật hợp lý theo bối cảnh game; giữ nguyên nếu đã rõ).
+2) Dịch từng câu thoại sang tiếng Việt đúng sắc thái nhân vật (trầm lắng, châm biếm, giận dữ, thân mật...).
+3) Giải thích ngắn gọn tiếng lóng (slang), thành ngữ, hoặc sắc thái văn hóa trong câu (nếu có).
+4) Rút trích 6–10 cụm giao tiếp / slang / idiom hay nhất để học viên lưu vào sổ từ vựng.
+
+TRẢ VỀ DUY NHẤT 1 JSON HỢP LỆ:
+{
+  "lines": [
+    { "index": 0, "speaker": "Tên nhân vật", "vi": "Bản dịch tiếng Việt đúng tông", "slangNoteVi": "Giải thích slang/sắc thái nếu có" }
+  ],
+  "vocab": [
+    {
+      "word": "cụm giao tiếp / slang / từ vựng",
+      "ipa": "/phiên âm/",
+      "pos": "cụm giao tiếp | slang | idiom | cụm động từ | từ vựng",
+      "meaningVi": "Nghĩa tiếng Việt",
+      "exampleEn": "Câu thoại mẫu tiếng Anh",
+      "exampleVi": "Nghĩa tiếng Việt",
+      "noteVi": "Bối cảnh/sắc thái sử dụng"
+    }
+  ]
+}
+
+Danh sách câu thoại:
+${numbered}`;
+
+  const rawText = await callGeminiGenerateContent({
+    apiKey,
+    parts: [{ text: prompt }],
+    temperature: 0.3,
+    responseMimeType: 'application/json',
+    timeoutMs: GEMINI_AUDIO_TIMEOUT_MS,
+  });
+
+  const parsed = JSON.parse(extractJsonObject(rawText)) as {
+    lines?: Array<{ index?: number; speaker?: string; vi?: string; slangNoteVi?: string }>;
+    vocab?: unknown;
+  };
+
+  const mapByIdx = new Map<number, { speaker?: string; vi?: string; slangNoteVi?: string }>();
+  if (Array.isArray(parsed.lines)) {
+    for (const item of parsed.lines) {
+      if (typeof item?.index === 'number') {
+        mapByIdx.set(item.index, {
+          speaker: typeof item.speaker === 'string' && item.speaker.trim() ? item.speaker.trim() : undefined,
+          vi: typeof item.vi === 'string' ? item.vi.trim() : undefined,
+          slangNoteVi: typeof item.slangNoteVi === 'string' ? item.slangNoteVi.trim() : undefined,
+        });
+      }
+    }
+  }
+
+  const enrichedLines = lines.map((line, idx) => {
+    const info = mapByIdx.get(idx);
+    if (!info) return line;
+    return {
+      ...line,
+      ...(info.speaker ? { speaker: info.speaker } : {}),
+      ...(info.vi ? { vi: info.vi } : {}),
+      ...(info.slangNoteVi ? { slangNoteVi: info.slangNoteVi } : {}),
+    };
+  });
+
+  return {
+    lines: enrichedLines,
+    vocab: normalizeMediaVocabList(parsed.vocab, 'game'),
+  };
+}
+
+/**
+ * Chấm phát âm & ngữ điệu Shadowing câu thoại game bằng Gemini AI.
+ */
+export async function evaluateShadowingWithGemini(params: {
+  apiKey: string;
+  speaker: string;
+  targetLineEn: string;
+  audioBlob?: Blob | null;
+  userTranscript?: string;
+}): Promise<ShadowingFeedbackResult> {
+  const { apiKey, speaker, targetLineEn, audioBlob, userTranscript } = params;
+  const hasAudio = Boolean(audioBlob && audioBlob.size > 0);
+  if (!hasAudio && !userTranscript?.trim()) {
+    throw new Error('Hãy thu âm giọng đọc của bạn trước khi nhờ AI chấm.');
+  }
+
+  const instruction = `Bạn là huấn luyện viên phát âm & ngữ điệu tiếng Anh (Shadowing Coach).
+Nhân vật mẫu: ${speaker}
+Câu thoại gốc: "${targetLineEn}"
+
+${hasAudio ? 'Hãy nghe trực tiếp bản ghi âm đính kèm của học viên đang đọc nhại lại câu trên.' : `Học viên đọc ra văn bản: "${userTranscript}"`}
+Đánh giá độ rõ âm, trọng âm, nối âm và ngữ điệu cảm xúc so với câu gốc.
+TRẢ VỀ DUY NHẤT 1 JSON HỢP LỆ:
+{
+  "clarityScore": 82,
+  "transcriptEn": "Lời bạn nghe được từ học viên",
+  "pronunciationVi": "Nhận xét ngắn gọn về phát âm âm cuối, nguyên âm, trọng âm bằng tiếng Việt",
+  "intonationVi": "Nhận xét về nhịp điệu, ngữ điệu và cảm xúc so với nhân vật gốc",
+  "tipVi": "1 mẹo cụ thể để đọc câu này tự nhiên hơn"
+}`;
+
+  const parts: Array<Record<string, unknown>> = [{ text: instruction }];
+  if (hasAudio && audioBlob) {
+    const base64Audio = await blobToBase64(audioBlob);
+    parts.push({
+      inlineData: {
+        mimeType: cleanAudioMimeType(audioBlob.type),
+        data: base64Audio,
+      },
+    });
+  }
+
+  const rawText = await callGeminiGenerateContent({
+    apiKey,
+    parts,
+    temperature: 0.3,
+    responseMimeType: 'application/json',
+    timeoutMs: hasAudio ? GEMINI_AUDIO_TIMEOUT_MS : GEMINI_TIMEOUT_MS,
+  });
+
+  const parsed = JSON.parse(extractJsonObject(rawText)) as Record<string, unknown>;
+  const rawScore = Number(parsed.clarityScore);
+  const clarityScore = Number.isFinite(rawScore) ? Math.max(0, Math.min(100, Math.round(rawScore))) : 75;
+
+  return {
+    clarityScore,
+    transcriptEn:
+      typeof parsed.transcriptEn === 'string' && parsed.transcriptEn.trim()
+        ? parsed.transcriptEn.trim()
+        : userTranscript?.trim() || targetLineEn,
+    pronunciationVi:
+      typeof parsed.pronunciationVi === 'string' && parsed.pronunciationVi.trim()
+        ? parsed.pronunciationVi.trim()
+        : 'Phát âm tương đối rõ các từ khóa chính.',
+    intonationVi:
+      typeof parsed.intonationVi === 'string' && parsed.intonationVi.trim()
+        ? parsed.intonationVi.trim()
+        : 'Nhịp điệu ổn, có thể nhấn mạnh thêm vào từ mang cảm xúc.',
+    tipVi:
+      typeof parsed.tipVi === 'string' && parsed.tipVi.trim()
+        ? parsed.tipVi.trim()
+        : 'Nghe lại câu mẫu và nhẩm theo nhịp ngắt nghỉ của nhân vật.',
+  };
 }

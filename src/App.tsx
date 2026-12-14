@@ -25,6 +25,12 @@ const SpeakingPage = lazy(() =>
 const VocabPage = lazy(() =>
   import('./pages/VocabPage').then((m) => ({ default: m.VocabPage }))
 );
+const MusicPage = lazy(() =>
+  import('./pages/MusicPage').then((m) => ({ default: m.MusicPage }))
+);
+const GamesPage = lazy(() =>
+  import('./pages/GamesPage').then((m) => ({ default: m.GamesPage }))
+);
 const SettingsPage = lazy(() =>
   import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
 );
@@ -36,6 +42,8 @@ const VALID_TABS: NavTab[] = [
   'reading',
   'writing',
   'speaking',
+  'music',
+  'games',
   'vocab',
   'settings',
 ];
@@ -101,6 +109,8 @@ function AppShell() {
         {activeTab === 'reading' && <ReadingPage />}
         {activeTab === 'writing' && <WritingPage onNavigate={handleNavigate} />}
         {activeTab === 'speaking' && <SpeakingPage onNavigate={handleNavigate} />}
+        {activeTab === 'music' && <MusicPage onNavigate={handleNavigate} />}
+        {activeTab === 'games' && <GamesPage onNavigate={handleNavigate} />}
         {activeTab === 'vocab' && <VocabPage />}
         {activeTab === 'settings' && <SettingsPage />}
       </Suspense>

@@ -3,7 +3,9 @@ import type {
   ActNumber,
   AIFeedbackResult,
   DailyProgress,
+  GameScene,
   LessonProgressRecord,
+  MusicTrack,
   PracticeSubmission,
   SkillBands,
   SkillType,
@@ -20,6 +22,9 @@ export interface PersistedState {
   starterSeeded: boolean;
   customVocab: VocabItem[];
   deletedCustomVocabIds: string[];
+  customMusicTracks?: MusicTrack[];
+  customGameScenes?: GameScene[];
+  deletedMediaIds?: string[];
   submissions: PracticeSubmission[];
   daily: DailyProgress;
   settingsUpdatedAt?: string;
@@ -411,6 +416,32 @@ export function mergePersistedStates(
     mergedDaily = localDailyToday || cloudDailyToday || createFreshDaily(today);
   }
 
+  // 8. Hợp nhất customMusicTracks & customGameScenes (ưu tiên bản có updatedAt mới hơn, tôn trọng tombstone deletedMediaIds)
+  const mergedDeletedMediaIds = Array.from(
+    new Set([...(local.deletedMediaIds || []), ...(cloud.deletedMediaIds || [])])
+  ).slice(-200);
+  const deletedMediaSet = new Set(mergedDeletedMediaIds);
+
+  const musicMap = new Map<string, MusicTrack>();
+  for (const item of [...(cloud.customMusicTracks || []), ...(local.customMusicTracks || [])]) {
+    if (!item?.id || deletedMediaSet.has(item.id)) continue;
+    const existing = musicMap.get(item.id);
+    if (!existing || toTimestamp(item.updatedAt) >= toTimestamp(existing.updatedAt)) {
+      musicMap.set(item.id, { ...item, isCustom: true });
+    }
+  }
+  const mergedCustomMusicTracks = Array.from(musicMap.values());
+
+  const gameMap = new Map<string, GameScene>();
+  for (const item of [...(cloud.customGameScenes || []), ...(local.customGameScenes || [])]) {
+    if (!item?.id || deletedMediaSet.has(item.id)) continue;
+    const existing = gameMap.get(item.id);
+    if (!existing || toTimestamp(item.updatedAt) >= toTimestamp(existing.updatedAt)) {
+      gameMap.set(item.id, { ...item, isCustom: true });
+    }
+  }
+  const mergedCustomGameScenes = Array.from(gameMap.values());
+
   const maxUpdated =
     toTimestamp(cloud.updatedAt) > toTimestamp(local.updatedAt)
       ? cloud.updatedAt
@@ -429,6 +460,9 @@ export function mergePersistedStates(
     starterSeeded: Boolean(local.starterSeeded || cloud.starterSeeded),
     customVocab: mergedCustomVocab,
     deletedCustomVocabIds: mergedDeletedCustomVocabIds,
+    ...(mergedCustomMusicTracks.length > 0 ? { customMusicTracks: mergedCustomMusicTracks } : {}),
+    ...(mergedCustomGameScenes.length > 0 ? { customGameScenes: mergedCustomGameScenes } : {}),
+    ...(mergedDeletedMediaIds.length > 0 ? { deletedMediaIds: mergedDeletedMediaIds } : {}),
     submissions: mergedSubmissions,
     daily: mergedDaily,
     ...(maxSettingsUpdated ? { settingsUpdatedAt: maxSettingsUpdated } : {}),
@@ -648,6 +682,29 @@ export function sanitizeImportedState(
     }
   }
 
+  // Validate customMusicTracks, customGameScenes, deletedMediaIds
+  const deletedMediaIds = Array.isArray(parsed.deletedMediaIds)
+    ? Array.from(
+        new Set(
+          parsed.deletedMediaIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        )
+      ).slice(-200)
+    : [];
+
+  const customMusicTracks: MusicTrack[] = Array.isArray(parsed.customMusicTracks)
+    ? parsed.customMusicTracks.filter(
+        (t): t is MusicTrack =>
+          Boolean(t && typeof t === 'object' && typeof t.id === 'string' && typeof t.title === 'string' && typeof t.youtubeId === 'string' && Array.isArray(t.lines))
+      )
+    : [];
+
+  const customGameScenes: GameScene[] = Array.isArray(parsed.customGameScenes)
+    ? parsed.customGameScenes.filter(
+        (g): g is GameScene =>
+          Boolean(g && typeof g === 'object' && typeof g.id === 'string' && typeof g.gameTitle === 'string' && typeof g.youtubeId === 'string' && Array.isArray(g.lines))
+      )
+    : [];
+
   const nowIso = new Date().toISOString();
   return {
     ok: true,
@@ -659,6 +716,9 @@ export function sanitizeImportedState(
       starterSeeded: parsed.starterSeeded !== undefined ? Boolean(parsed.starterSeeded) : true,
       customVocab,
       deletedCustomVocabIds,
+      ...(customMusicTracks.length > 0 ? { customMusicTracks } : {}),
+      ...(customGameScenes.length > 0 ? { customGameScenes } : {}),
+      ...(deletedMediaIds.length > 0 ? { deletedMediaIds } : {}),
       submissions: submissions.slice(0, 30),
       daily,
       settingsUpdatedAt: nowIso,

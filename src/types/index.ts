@@ -9,6 +9,8 @@ export type NavTab =
   | 'reading'
   | 'writing'
   | 'speaking'
+  | 'music'
+  | 'games'
   | 'vocab'
   | 'settings';
 
@@ -211,4 +213,70 @@ export interface PlacementQuestion {
   options: string[];
   correctIndex: number;
   weight: number;
+}
+
+export interface MediaVocabEntry {
+  id: string;
+  word: string;
+  ipa: string;
+  pos: string;
+  meaningVi: string;
+  exampleEn: string;
+  exampleVi: string;
+  noteVi?: string;
+}
+
+export interface MusicLine {
+  id: string;
+  startSec: number;
+  endSec?: number;
+  en: string;
+  vi?: string;
+  slangNoteVi?: string;
+}
+
+export interface MusicTrack {
+  id: string;
+  title: string;
+  artist: string;
+  youtubeId: string;
+  levelTag?: string;
+  xpReward: number;
+  lines: MusicLine[];
+  vocab: MediaVocabEntry[];
+  aiAnalyzed?: boolean;
+  isCustom?: boolean;
+  updatedAt?: string;
+}
+
+export interface GameDialogueLine {
+  id: string;
+  speaker: string;
+  startSec: number;
+  endSec?: number;
+  en: string;
+  vi?: string;
+  slangNoteVi?: string;
+}
+
+export interface GameScene {
+  id: string;
+  gameTitle: string;
+  sceneTitle: string;
+  youtubeId: string;
+  genreTag?: string;
+  xpReward: number;
+  lines: GameDialogueLine[];
+  vocab: MediaVocabEntry[];
+  aiAnalyzed?: boolean;
+  isCustom?: boolean;
+  updatedAt?: string;
+}
+
+export interface ShadowingFeedbackResult {
+  clarityScore: number;
+  transcriptEn: string;
+  pronunciationVi: string;
+  intonationVi: string;
+  tipVi: string;
 }
