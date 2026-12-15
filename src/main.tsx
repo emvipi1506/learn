@@ -18,6 +18,17 @@ if (typeof window !== 'undefined') {
       window.location.reload();
     }
   });
+
+  // Tự động tải lại trang 1 lần khi Service Worker PWA cập nhật sang bản deploy mới
+  if ('serviceWorker' in navigator) {
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    let swReloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || swReloaded) return;
+      swReloaded = true;
+      window.location.reload();
+    });
+  }
 }
 
 createRoot(document.getElementById('root')!).render(

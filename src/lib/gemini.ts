@@ -10,6 +10,7 @@ const GEMINI_KEY_STORAGE = 'grimoire_gemini_api_key';
 const GEMINI_MODEL_CANDIDATES = [
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
+  'gemini-flash-lite-latest',
   'gemini-2.5-flash-lite',
   'gemini-3.8-flash',
   'gemini-2.5-flash',
@@ -379,7 +380,9 @@ async function callGeminiGenerateContent(params: {
     : [...GEMINI_MODEL_CANDIDATES];
 
   const isConfigUnsupportedError = (errBody: string) =>
-    /responseMimeType|JSON mode|temperature|thinking|unknown name|unsupported/i.test(errBody);
+    /responseMimeType|JSON mode|temperature|thinking|budget|unknown name|unsupported|invalid json payload|cannot find field|deprecated|not allowed|not enabled/i.test(
+      errBody
+    );
 
   const tryModels = async (
     models: string[],
