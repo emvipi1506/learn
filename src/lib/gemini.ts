@@ -7,11 +7,19 @@ import type {
 } from '../types';
 
 const GEMINI_KEY_STORAGE = 'grimoire_gemini_api_key';
-const GEMINI_ENDPOINT =
-  'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+const GEMINI_MODEL_CANDIDATES = [
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash',
+] as const;
+let cachedWorkingModel: string | null = null;
 const GEMINI_TIMEOUT_MS = 25000;
 const GEMINI_AUDIO_TIMEOUT_MS = 35000;
 const MAX_AUDIO_BYTES = 15 * 1024 * 1024;
+
+function buildGeminiEndpoint(model: string): string {
+  return `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+}
 
 export function cleanAudioMimeType(mimeType: string): string {
   const base = mimeType.split(';')[0].trim().toLowerCase();
@@ -156,6 +164,60 @@ export function parseAndNormalizeGeminiFeedback(rawText: string): AIFeedbackResu
   };
 }
 
+async function callGeminiSingleAttempt(params: {
+  apiKey: string;
+  model: string;
+  parts: Array<Record<string, unknown>>;
+  temperature?: number;
+  includeThinkingBudget: boolean;
+  responseMimeType?: string;
+  timeoutMs: number;
+}): Promise<Response> {
+  const { apiKey, model, parts, temperature, includeThinkingBudget, responseMimeType, timeoutMs } = params;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const generationConfig: Record<string, unknown> = {};
+    if (typeof temperature === 'number') {
+      generationConfig.temperature = temperature;
+    }
+    if (includeThinkingBudget) {
+      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    }
+    if (responseMimeType) {
+      generationConfig.responseMimeType = responseMimeType;
+    }
+
+    return await fetch(buildGeminiEndpoint(model), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        contents: [
+          {
+            role: 'user',
+            parts,
+          },
+        ],
+        ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
+      }),
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error(
+        `Quá thời gian phản hồi AI (${Math.round(timeoutMs / 1000)} giây). Hãy kiểm tra kết nối mạng và thử lại.`
+      );
+    }
+    throw new Error('Không thể kết nối tới máy chủ Gemini AI. Vui lòng kiểm tra kết nối mạng.');
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 async function callGeminiGenerateContent(params: {
   apiKey: string;
   parts: Array<Record<string, unknown>>;
@@ -169,67 +231,91 @@ async function callGeminiGenerateContent(params: {
     throw new Error('Bạn chưa nhập Gemini API Key trong mục Cài đặt.');
   }
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  const orderedModels = cachedWorkingModel
+    ? [cachedWorkingModel, ...GEMINI_MODEL_CANDIDATES.filter((m) => m !== cachedWorkingModel)]
+    : [...GEMINI_MODEL_CANDIDATES];
 
-  let response: Response;
-  try {
-    const generationConfig: Record<string, unknown> = {
+  let response: Response | null = null;
+  let lastErrorText = '';
+  let lastStatus = 0;
+
+  for (const model of orderedModels) {
+    let attemptRes = await callGeminiSingleAttempt({
+      apiKey: trimmedKey,
+      model,
+      parts,
       temperature,
-      thinkingConfig: { thinkingBudget: 0 },
-    };
-    if (responseMimeType) {
-      generationConfig.responseMimeType = responseMimeType;
-    }
-    response = await fetch(GEMINI_ENDPOINT, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': trimmedKey,
-      },
-      signal: controller.signal,
-      body: JSON.stringify({
-        contents: [
-          {
-            role: 'user',
-            parts,
-          },
-        ],
-        generationConfig,
-      }),
+      includeThinkingBudget: true,
+      responseMimeType,
+      timeoutMs,
     });
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw new Error(
-        `Quá thời gian phản hồi AI (${Math.round(timeoutMs / 1000)} giây). Hãy kiểm tra kết nối mạng và thử lại.`
-      );
+
+    // Một số model Gemini thế hệ mới (3.5/3.8) không còn nhận tham số temperature hoặc thinkingBudget -> thử lại với config tối giản
+    if (attemptRes.status === 400) {
+      const errBody = await attemptRes.text();
+      if (/temperature|thinking|unknown name|unsupported/i.test(errBody)) {
+        attemptRes = await callGeminiSingleAttempt({
+          apiKey: trimmedKey,
+          model,
+          parts,
+          includeThinkingBudget: false,
+          responseMimeType,
+          timeoutMs,
+        });
+      } else {
+        lastStatus = attemptRes.status;
+        lastErrorText = errBody;
+        response = attemptRes;
+        break;
+      }
     }
-    throw new Error('Không thể kết nối tới máy chủ Gemini AI. Vui lòng kiểm tra kết nối mạng.');
-  } finally {
-    clearTimeout(timeoutId);
+
+    if (attemptRes.status === 404) {
+      lastStatus = 404;
+      lastErrorText = await attemptRes.text();
+      if (cachedWorkingModel === model) {
+        cachedWorkingModel = null;
+      }
+      continue;
+    }
+
+    response = attemptRes;
+    if (attemptRes.ok) {
+      cachedWorkingModel = model;
+    } else {
+      lastStatus = attemptRes.status;
+      lastErrorText = await attemptRes.text();
+    }
+    break;
   }
 
-  if (!response.ok) {
-    const errText = await response.text();
+  if (!response || !response.ok) {
+    const status = response ? lastStatus || response.status : lastStatus;
+    const errText = lastErrorText;
     if (
-      response.status === 401 ||
-      response.status === 403 ||
+      status === 401 ||
+      status === 403 ||
       /api_key_invalid|api key not valid/i.test(errText)
     ) {
       throw new Error('Gemini API Key không hợp lệ hoặc chưa được cấp quyền. Hãy kiểm tra lại trong mục Cài đặt.');
     }
-    if (response.status === 400) {
+    if (status === 400) {
       throw new Error(
         'Yêu cầu hoặc định dạng âm thanh gửi lên Gemini AI chưa hợp lệ (400). Hãy thử thu lại hoặc gõ transcript.'
       );
     }
-    if (response.status === 429) {
+    if (status === 404) {
+      throw new Error(
+        'Model Gemini AI hiện không khả dụng cho API Key này (404). Hãy tạo lại API Key mới tại Google AI Studio.'
+      );
+    }
+    if (status === 429) {
       throw new Error('Đã vượt quá hạn mức gọi Gemini API (429). Vui lòng đợi một lát rồi thử lại.');
     }
-    if (response.status === 500 || response.status === 503) {
-      throw new Error(`Máy chủ Gemini AI đang quá tải hoặc gặp sự cố (${response.status}). Vui lòng thử lại sau ít phút.`);
+    if (status === 500 || status === 503) {
+      throw new Error(`Máy chủ Gemini AI đang quá tải hoặc gặp sự cố (${status}). Vui lòng thử lại sau ít phút.`);
     }
-    throw new Error(`Lỗi kết nối Gemini API (${response.status}): ${errText.slice(0, 160)}`);
+    throw new Error(`Lỗi kết nối Gemini API (${status}): ${errText.slice(0, 160)}`);
   }
 
   let data: {
@@ -408,8 +494,35 @@ function normalizeMediaVocabList(rawVocab: unknown, prefix: string): MediaVocabE
   return result;
 }
 
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function parseJsonSafe<T>(rawText: string, contextLabel: string): T {
+  try {
+    return JSON.parse(extractJsonObject(rawText)) as T;
+  } catch {
+    throw new Error(`Phản hồi AI cho ${contextLabel} chưa đúng định dạng JSON. Vui lòng thử bấm phân tích lại.`);
+  }
+}
+
+function resolveLineIndex(rawIndex: unknown, fallbackIndex: number): number {
+  if (typeof rawIndex === 'number' && Number.isInteger(rawIndex) && rawIndex >= 0) {
+    return rawIndex;
+  }
+  if (typeof rawIndex === 'string' && /^\d+$/.test(rawIndex.trim())) {
+    return Number(rawIndex.trim());
+  }
+  return fallbackIndex;
+}
+
 /**
  * Phân tích lời bài hát bằng Gemini AI (dịch tiếng Việt, giải thích slang/idiom, rút trích từ vựng) — chỉ gọi 1 lần rồi lưu cache.
+ * Tự động chia lô 35 dòng để dịch đầy đủ cả bài hát dài mà không bị cắt MAX_TOKENS.
  */
 export async function analyzeMusicLyricsWithGemini(params: {
   apiKey: string;
@@ -418,18 +531,33 @@ export async function analyzeMusicLyricsWithGemini(params: {
   lines: MusicLine[];
 }): Promise<{ lines: MusicLine[]; vocab: MediaVocabEntry[] }> {
   const { apiKey, title, artist, lines } = params;
-  const targetLines = lines.slice(0, 65);
-  const numbered = targetLines.map((l, idx) => `${idx}: ${l.en}`).join('\n');
+  const targetLines = lines.slice(0, 140);
+  const batches = chunkArray(targetLines, 35);
 
-  const prompt = `Bạn là giáo viên tiếng Anh am hiểu âm nhạc US-UK, tiếng lóng (slang) và thành ngữ (idiom), đang dạy học viên Việt Nam.
+  const mapByIdx = new Map<number, { vi?: string; slangNoteVi?: string }>();
+  let collectedVocab: MediaVocabEntry[] = [];
+
+  for (let b = 0; b < batches.length; b++) {
+    const batch = batches[b];
+    const baseOffset = b * 35;
+    const numbered = batch.map((l, idx) => `${baseOffset + idx}: ${l.en}`).join('\n');
+    const includeVocab = b === 0;
+
+    const prompt = `Bạn là giáo viên tiếng Anh am hiểu âm nhạc US-UK, tiếng lóng (slang) và thành ngữ (idiom), đang dạy học viên Việt Nam.
 Bài hát: "${title}" — ${artist || 'Unknown'}
 
-Hãy dịch từng câu hát sang tiếng Việt tự nhiên, giải thích ngắn gọn slang/idiom/ngữ pháp (nếu có), và rút trích 6–10 từ vựng/idiom/slang đáng học nhất từ bài.
+Hãy dịch ĐẦY ĐỦ TỪNG CÂU hát dưới đây sang tiếng Việt tự nhiên (bắt buộc giữ đúng "index" của từng câu và không được bỏ sót câu nào), giải thích ngắn gọn slang/idiom/ngữ pháp (nếu có)${
+      includeVocab
+        ? ', và rút trích 6–10 từ vựng/idiom/slang đáng học nhất từ bài.'
+        : '.'
+    }
 TRẢ VỀ DUY NHẤT 1 JSON HỢP LỆ (không kèm markdown):
 {
   "lines": [
-    { "index": 0, "vi": "Bản dịch tiếng Việt mượt mà", "slangNoteVi": "Giải thích ngắn slang/idiom/ngữ pháp nếu câu có điểm đáng chú ý, hoặc để trống" }
-  ],
+    { "index": ${baseOffset}, "vi": "Bản dịch tiếng Việt mượt mà", "slangNoteVi": "Giải thích ngắn slang/idiom/ngữ pháp nếu có, hoặc để trống" }
+  ]${
+    includeVocab
+      ? `,
   "vocab": [
     {
       "word": "từ hoặc cụm từ",
@@ -440,40 +568,53 @@ TRẢ VỀ DUY NHẤT 1 JSON HỢP LỆ (không kèm markdown):
       "exampleVi": "Nghĩa tiếng Việt của câu ví dụ",
       "noteVi": "Ghi chú sắc thái sử dụng (tùy chọn)"
     }
-  ]
+  ]`
+      : ''
+  }
 }
 
 Lời bài hát:
 ${numbered}`;
 
-  const rawText = await callGeminiGenerateContent({
-    apiKey,
-    parts: [{ text: prompt }],
-    temperature: 0.3,
-    responseMimeType: 'application/json',
-    timeoutMs: GEMINI_AUDIO_TIMEOUT_MS,
-  });
+    const rawText = await callGeminiGenerateContent({
+      apiKey,
+      parts: [{ text: prompt }],
+      temperature: 0.25,
+      responseMimeType: 'application/json',
+      timeoutMs: GEMINI_AUDIO_TIMEOUT_MS,
+    });
 
-  const parsed = JSON.parse(extractJsonObject(rawText)) as {
-    lines?: Array<{ index?: number; vi?: string; slangNoteVi?: string }>;
-    vocab?: unknown;
-  };
+    const parsed = parseJsonSafe<{
+      lines?: Array<{ index?: unknown; vi?: unknown; slangNoteVi?: unknown }>;
+      vocab?: unknown;
+    }>(rawText, 'lời bài hát');
 
-  const mapByIdx = new Map<number, { vi?: string; slangNoteVi?: string }>();
-  if (Array.isArray(parsed.lines)) {
-    for (const item of parsed.lines) {
-      if (typeof item?.index === 'number') {
-        mapByIdx.set(item.index, {
-          vi: typeof item.vi === 'string' ? item.vi.trim() : undefined,
-          slangNoteVi: typeof item.slangNoteVi === 'string' ? item.slangNoteVi.trim() : undefined,
-        });
+    if (Array.isArray(parsed.lines)) {
+      for (let i = 0; i < parsed.lines.length; i++) {
+        const item = parsed.lines[i];
+        if (!item || typeof item !== 'object') continue;
+        const resolvedIdx = resolveLineIndex(item.index, baseOffset + i);
+        const vi = typeof item.vi === 'string' ? item.vi.trim() : '';
+        const slangNoteVi = typeof item.slangNoteVi === 'string' ? item.slangNoteVi.trim() : '';
+        if (vi || slangNoteVi) {
+          mapByIdx.set(resolvedIdx, {
+            ...(vi ? { vi } : {}),
+            ...(slangNoteVi ? { slangNoteVi } : {}),
+          });
+        }
       }
+    }
+
+    if (includeVocab) {
+      collectedVocab = normalizeMediaVocabList(parsed.vocab, 'music');
     }
   }
 
+  let translatedCount = 0;
   const enrichedLines = lines.map((line, idx) => {
     const info = mapByIdx.get(idx);
     if (!info) return line;
+    if (info.vi) translatedCount += 1;
     return {
       ...line,
       ...(info.vi ? { vi: info.vi } : {}),
@@ -481,9 +622,13 @@ ${numbered}`;
     };
   });
 
+  if (translatedCount === 0) {
+    throw new Error('AI chưa trả về bản dịch cho từng câu hát. Vui lòng thử bấm "Phân Tích Lại AI".');
+  }
+
   return {
     lines: enrichedLines,
-    vocab: normalizeMediaVocabList(parsed.vocab, 'music'),
+    vocab: collectedVocab,
   };
 }
 
@@ -497,25 +642,37 @@ export async function analyzeGameDialogueWithGemini(params: {
   lines: GameDialogueLine[];
 }): Promise<{ lines: GameDialogueLine[]; vocab: MediaVocabEntry[] }> {
   const { apiKey, gameTitle, sceneTitle, lines } = params;
-  const targetLines = lines.slice(0, 65);
-  const numbered = targetLines
-    .map((l, idx) => `${idx}: [${l.speaker}] ${l.en}`)
-    .join('\n');
+  const targetLines = lines.slice(0, 140);
+  const batches = chunkArray(targetLines, 35);
 
-  const prompt = `Bạn là chuyên gia tiếng Anh giao tiếp bản xứ và am hiểu cốt truyện Game AAA.
+  const mapByIdx = new Map<number, { speaker?: string; vi?: string; slangNoteVi?: string }>();
+  let collectedVocab: MediaVocabEntry[] = [];
+
+  for (let b = 0; b < batches.length; b++) {
+    const batch = batches[b];
+    const baseOffset = b * 35;
+    const numbered = batch.map((l, idx) => `${baseOffset + idx}: [${l.speaker}] ${l.en}`).join('\n');
+    const includeVocab = b === 0;
+
+    const prompt = `Bạn là chuyên gia tiếng Anh giao tiếp bản xứ và am hiểu cốt truyện Game AAA.
 Game: "${gameTitle}" — Phân cảnh: "${sceneTitle}"
 
 Hãy:
 1) Tự động nhận diện và chuẩn hóa tên nhân vật nói cho từng dòng (nếu dòng đang ghi "Nhân vật", hãy suy luận tên nhân vật hợp lý theo bối cảnh game; giữ nguyên nếu đã rõ).
-2) Dịch từng câu thoại sang tiếng Việt đúng sắc thái nhân vật (trầm lắng, châm biếm, giận dữ, thân mật...).
-3) Giải thích ngắn gọn tiếng lóng (slang), thành ngữ, hoặc sắc thái văn hóa trong câu (nếu có).
-4) Rút trích 6–10 cụm giao tiếp / slang / idiom hay nhất để học viên lưu vào sổ từ vựng.
+2) Dịch ĐẦY ĐỦ TỪNG CÂU thoại sang tiếng Việt đúng sắc thái nhân vật (bắt buộc giữ đúng "index" của từng câu).
+3) Giải thích ngắn gọn tiếng lóng (slang), thành ngữ, hoặc sắc thái văn hóa trong câu (nếu có).${
+      includeVocab
+        ? '\n4) Rút trích 6–10 cụm giao tiếp / slang / idiom hay nhất để học viên lưu vào sổ từ vựng.'
+        : ''
+    }
 
 TRẢ VỀ DUY NHẤT 1 JSON HỢP LỆ:
 {
   "lines": [
-    { "index": 0, "speaker": "Tên nhân vật", "vi": "Bản dịch tiếng Việt đúng tông", "slangNoteVi": "Giải thích slang/sắc thái nếu có" }
-  ],
+    { "index": ${baseOffset}, "speaker": "Tên nhân vật", "vi": "Bản dịch tiếng Việt đúng tông", "slangNoteVi": "Giải thích slang/sắc thái nếu có" }
+  ]${
+    includeVocab
+      ? `,
   "vocab": [
     {
       "word": "cụm giao tiếp / slang / từ vựng",
@@ -526,41 +683,55 @@ TRẢ VỀ DUY NHẤT 1 JSON HỢP LỆ:
       "exampleVi": "Nghĩa tiếng Việt",
       "noteVi": "Bối cảnh/sắc thái sử dụng"
     }
-  ]
+  ]`
+      : ''
+  }
 }
 
 Danh sách câu thoại:
 ${numbered}`;
 
-  const rawText = await callGeminiGenerateContent({
-    apiKey,
-    parts: [{ text: prompt }],
-    temperature: 0.3,
-    responseMimeType: 'application/json',
-    timeoutMs: GEMINI_AUDIO_TIMEOUT_MS,
-  });
+    const rawText = await callGeminiGenerateContent({
+      apiKey,
+      parts: [{ text: prompt }],
+      temperature: 0.25,
+      responseMimeType: 'application/json',
+      timeoutMs: GEMINI_AUDIO_TIMEOUT_MS,
+    });
 
-  const parsed = JSON.parse(extractJsonObject(rawText)) as {
-    lines?: Array<{ index?: number; speaker?: string; vi?: string; slangNoteVi?: string }>;
-    vocab?: unknown;
-  };
+    const parsed = parseJsonSafe<{
+      lines?: Array<{ index?: unknown; speaker?: unknown; vi?: unknown; slangNoteVi?: unknown }>;
+      vocab?: unknown;
+    }>(rawText, 'hội thoại game');
 
-  const mapByIdx = new Map<number, { speaker?: string; vi?: string; slangNoteVi?: string }>();
-  if (Array.isArray(parsed.lines)) {
-    for (const item of parsed.lines) {
-      if (typeof item?.index === 'number') {
-        mapByIdx.set(item.index, {
-          speaker: typeof item.speaker === 'string' && item.speaker.trim() ? item.speaker.trim() : undefined,
-          vi: typeof item.vi === 'string' ? item.vi.trim() : undefined,
-          slangNoteVi: typeof item.slangNoteVi === 'string' ? item.slangNoteVi.trim() : undefined,
-        });
+    if (Array.isArray(parsed.lines)) {
+      for (let i = 0; i < parsed.lines.length; i++) {
+        const item = parsed.lines[i];
+        if (!item || typeof item !== 'object') continue;
+        const resolvedIdx = resolveLineIndex(item.index, baseOffset + i);
+        const speaker = typeof item.speaker === 'string' && item.speaker.trim() ? item.speaker.trim() : '';
+        const vi = typeof item.vi === 'string' ? item.vi.trim() : '';
+        const slangNoteVi = typeof item.slangNoteVi === 'string' ? item.slangNoteVi.trim() : '';
+        if (speaker || vi || slangNoteVi) {
+          mapByIdx.set(resolvedIdx, {
+            ...(speaker ? { speaker } : {}),
+            ...(vi ? { vi } : {}),
+            ...(slangNoteVi ? { slangNoteVi } : {}),
+          });
+        }
       }
+    }
+
+    if (includeVocab) {
+      collectedVocab = normalizeMediaVocabList(parsed.vocab, 'game');
     }
   }
 
+  let translatedCount = 0;
   const enrichedLines = lines.map((line, idx) => {
     const info = mapByIdx.get(idx);
     if (!info) return line;
+    if (info.vi) translatedCount += 1;
     return {
       ...line,
       ...(info.speaker ? { speaker: info.speaker } : {}),
@@ -569,9 +740,13 @@ ${numbered}`;
     };
   });
 
+  if (translatedCount === 0) {
+    throw new Error('AI chưa trả về bản dịch cho từng câu thoại. Vui lòng thử bấm "Phân Tích Lại AI".');
+  }
+
   return {
     lines: enrichedLines,
-    vocab: normalizeMediaVocabList(parsed.vocab, 'game'),
+    vocab: collectedVocab,
   };
 }
 
