@@ -67,13 +67,19 @@ export async function discoverAvailableGeminiModels(apiKey: string): Promise<str
 }
 
 /**
- * Kiểm tra nhanh kết nối Gemini API Key và trả về tên model đang hoạt động.
+ * Kiểm tra nhanh kết nối Gemini API Key, liệt kê model khả dụng từ Google AI Studio và trả về model đang hoạt động.
  */
-export async function testGeminiConnection(apiKey: string): Promise<{ ok: boolean; model?: string; message: string }> {
+export async function testGeminiConnection(apiKey: string): Promise<{
+  ok: boolean;
+  model?: string;
+  availableModels?: string[];
+  message: string;
+}> {
   const trimmedKey = apiKey.trim();
   if (!trimmedKey) {
     return { ok: false, message: 'Vui lòng dán Gemini API Key trước khi kiểm tra.' };
   }
+  const availableModels = await discoverAvailableGeminiModels(trimmedKey);
   try {
     const reply = await callGeminiGenerateContent({
       apiKey: trimmedKey,
@@ -81,15 +87,23 @@ export async function testGeminiConnection(apiKey: string): Promise<{ ok: boolea
       temperature: 0,
       timeoutMs: 15000,
     });
+    const modelNote = cachedWorkingModel ? `model: ${cachedWorkingModel}` : 'đã kết nối';
     return {
       ok: true,
       model: cachedWorkingModel || undefined,
-      message: `Kết nối thành công${cachedWorkingModel ? ` (model: ${cachedWorkingModel})` : ''}! Phản hồi: ${reply.slice(0, 30)}`,
+      availableModels,
+      message: `Kết nối thành công (${modelNote})! Phản hồi: ${reply.slice(0, 30)}`,
     };
   } catch (err) {
+    const baseMsg = err instanceof Error ? err.message : 'Không thể kết nối Gemini API.';
+    const sampleModels =
+      availableModels.length > 0
+        ? ` (Key của bạn đang mở: ${availableModels.slice(0, 4).join(', ')})`
+        : ' (Không lấy được danh sách model — hãy kiểm tra lại API Key hoặc mạng)';
     return {
       ok: false,
-      message: err instanceof Error ? err.message : 'Không thể kết nối Gemini API.',
+      availableModels,
+      message: `${baseMsg}${sampleModels}`,
     };
   }
 }
@@ -130,16 +144,17 @@ export function getSavedGeminiKey(): string {
   }
 }
 
-export function saveGeminiKey(key: string): void {
+export function saveGeminiKey(key: string): boolean {
   try {
     const trimmed = key.trim();
     if (!trimmed) {
       localStorage.removeItem(GEMINI_KEY_STORAGE);
-    } else {
-      localStorage.setItem(GEMINI_KEY_STORAGE, trimmed);
+      return true;
     }
+    localStorage.setItem(GEMINI_KEY_STORAGE, trimmed);
+    return localStorage.getItem(GEMINI_KEY_STORAGE) === trimmed;
   } catch {
-    // ignore storage errors
+    return false;
   }
 }
 

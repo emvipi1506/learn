@@ -16,7 +16,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useApp } from '../store/AppContext';
-import { testGeminiConnection } from '../lib/gemini';
+import { getSavedGeminiKey, testGeminiConnection } from '../lib/gemini';
 import {
   getPWAInstallState,
   subscribePWAInstall,
@@ -139,23 +139,34 @@ export function SettingsPage() {
     const trimmed = keyInput.trim();
     setGeminiApiKey(trimmed);
     setKeyTestResult(null);
-    setKeyNotice(
-      trimmed ? 'Đã lưu Gemini API Key.' : 'Đã xóa Gemini API Key khỏi thiết bị.'
-    );
+    const persisted = getSavedGeminiKey();
+    if (trimmed && persisted !== trimmed) {
+      setKeyNotice(
+        'Trình duyệt đang chặn lưu cục bộ (chế độ Ẩn danh hoặc chặn bộ nhớ). Khóa chỉ giữ tạm trong phiên này.'
+      );
+    } else {
+      setKeyNotice(
+        trimmed ? 'Đã lưu Gemini API Key vào thiết bị.' : 'Đã xóa Gemini API Key khỏi thiết bị.'
+      );
+    }
     if (keyTimerRef.current !== null) {
       window.clearTimeout(keyTimerRef.current);
     }
     keyTimerRef.current = window.setTimeout(() => {
       keyTimerRef.current = null;
       setKeyNotice(null);
-    }, 2500);
+    }, 3500);
   };
 
   const handleTestKey = async () => {
     setTestingKey(true);
     setKeyTestResult(null);
+    const candidate = keyInput.trim() || geminiApiKey;
+    if (candidate && candidate !== geminiApiKey) {
+      setGeminiApiKey(candidate);
+    }
     try {
-      const res = await testGeminiConnection(keyInput.trim() || geminiApiKey);
+      const res = await testGeminiConnection(candidate);
       setKeyTestResult({ ok: res.ok, text: res.message });
     } finally {
       setTestingKey(false);
@@ -460,13 +471,24 @@ export function SettingsPage() {
               <span>{keyTestResult.text}</span>
             </p>
           )}
-          <p className="text-xs text-[#968D80]">
-            Tạo khóa miễn phí tại{' '}
-            <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer" className="text-[#E2C88D] underline">
-              Google AI Studio
-            </a>
-            .
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#968D80]">
+            <span>
+              Trạng thái trên trình duyệt này:{' '}
+              {geminiApiKey ? (
+                <strong className="text-[#7BC2A0] font-mono">
+                  Đã lưu ({geminiApiKey.slice(0, 6)}...{geminiApiKey.slice(-4)})
+                </strong>
+              ) : (
+                <span className="text-[#F2B5BC]">Chưa lưu khóa</span>
+              )}
+            </span>
+            <span>
+              Tạo khóa miễn phí tại{' '}
+              <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer" className="text-[#E2C88D] underline">
+                Google AI Studio
+              </a>
+            </span>
+          </div>
         </form>
       </section>
 
