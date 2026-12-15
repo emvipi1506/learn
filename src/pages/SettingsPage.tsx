@@ -16,6 +16,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useApp } from '../store/AppContext';
+import { testGeminiConnection } from '../lib/gemini';
 import {
   getPWAInstallState,
   subscribePWAInstall,
@@ -57,6 +58,8 @@ export function SettingsPage() {
   const [keyInput, setKeyInput] = useState(geminiApiKey);
   const [showKey, setShowKey] = useState(false);
   const [keyNotice, setKeyNotice] = useState<string | null>(null);
+  const [testingKey, setTestingKey] = useState(false);
+  const [keyTestResult, setKeyTestResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
   const [signupName, setSignupName] = useState('');
@@ -135,6 +138,7 @@ export function SettingsPage() {
     e.preventDefault();
     const trimmed = keyInput.trim();
     setGeminiApiKey(trimmed);
+    setKeyTestResult(null);
     setKeyNotice(
       trimmed ? 'Đã lưu Gemini API Key.' : 'Đã xóa Gemini API Key khỏi thiết bị.'
     );
@@ -145,6 +149,17 @@ export function SettingsPage() {
       keyTimerRef.current = null;
       setKeyNotice(null);
     }, 2500);
+  };
+
+  const handleTestKey = async () => {
+    setTestingKey(true);
+    setKeyTestResult(null);
+    try {
+      const res = await testGeminiConnection(keyInput.trim() || geminiApiKey);
+      setKeyTestResult({ ok: res.ok, text: res.message });
+    } finally {
+      setTestingKey(false);
+    }
   };
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
@@ -424,11 +439,25 @@ export function SettingsPage() {
             <button type="submit" className="btn-crimson px-5 py-2.5 text-xs uppercase tracking-[0.14em] cursor-pointer">
               Lưu Khóa AI
             </button>
+            <button
+              type="button"
+              onClick={handleTestKey}
+              disabled={testingKey}
+              className="btn-ghost-brass px-4 py-2.5 text-xs uppercase tracking-[0.12em] cursor-pointer disabled:opacity-50"
+            >
+              {testingKey ? 'Đang thử...' : 'Kiểm Tra API'}
+            </button>
           </div>
 
           {keyNotice && (
             <p className="text-xs text-[#7BC2A0] flex items-center gap-1.5">
               <Check className="w-4 h-4" /> {keyNotice}
+            </p>
+          )}
+          {keyTestResult && (
+            <p className={`text-xs flex items-center gap-1.5 ${keyTestResult.ok ? 'text-[#7BC2A0]' : 'text-[#F2B5BC]'}`}>
+              {keyTestResult.ok ? <Check className="w-4 h-4 shrink-0" /> : <AlertTriangle className="w-4 h-4 shrink-0" />}
+              <span>{keyTestResult.text}</span>
             </p>
           )}
           <p className="text-xs text-[#968D80]">

@@ -10,6 +10,7 @@ const GEMINI_KEY_STORAGE = 'grimoire_gemini_api_key';
 const GEMINI_MODEL_CANDIDATES = [
   'gemini-3.8-flash',
   'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
   'gemini-2.5-flash',
 ] as const;
 let cachedWorkingModel: string | null = null;
@@ -19,6 +20,78 @@ const MAX_AUDIO_BYTES = 15 * 1024 * 1024;
 
 function buildGeminiEndpoint(model: string): string {
   return `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+}
+
+/**
+ * Tự động truy vấn danh sách model khả dụng cho API Key hiện tại (khi các tên model mặc định trả về 404).
+ */
+export async function discoverAvailableGeminiModels(apiKey: string): Promise<string[]> {
+  const trimmedKey = apiKey.trim();
+  if (!trimmedKey) return [];
+  try {
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=50', {
+      headers: { 'x-goog-api-key': trimmedKey },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+    };
+    const list = Array.isArray(data.models) ? data.models : [];
+    const usable = list
+      .filter(
+        (m) =>
+          typeof m.name === 'string' &&
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes('generateContent')
+      )
+      .map((m) => m.name!.replace(/^models\//, ''))
+      .filter((name) => !/embedding|imagen|veo|tts|live|audio|robotics|computer-use/i.test(name));
+
+    // Ưu tiên flash -> pro -> các model gemini khác
+    return usable.sort((a, b) => {
+      const score = (n: string) => {
+        if (/gemini-4.*flash/i.test(n)) return 100;
+        if (/gemini-3\.\d+.*flash/i.test(n)) return 90;
+        if (/flash/i.test(n)) return 80;
+        if (/gemini-4/i.test(n)) return 70;
+        if (/gemini-3/i.test(n)) return 60;
+        if (/pro/i.test(n)) return 50;
+        return 10;
+      };
+      return score(b) - score(a);
+    });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Kiểm tra nhanh kết nối Gemini API Key và trả về tên model đang hoạt động.
+ */
+export async function testGeminiConnection(apiKey: string): Promise<{ ok: boolean; model?: string; message: string }> {
+  const trimmedKey = apiKey.trim();
+  if (!trimmedKey) {
+    return { ok: false, message: 'Vui lòng dán Gemini API Key trước khi kiểm tra.' };
+  }
+  try {
+    const reply = await callGeminiGenerateContent({
+      apiKey: trimmedKey,
+      parts: [{ text: 'Reply with OK only.' }],
+      temperature: 0,
+      timeoutMs: 15000,
+    });
+    return {
+      ok: true,
+      model: cachedWorkingModel || undefined,
+      message: `Kết nối thành công${cachedWorkingModel ? ` (model: ${cachedWorkingModel})` : ''}! Phản hồi: ${reply.slice(0, 30)}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : 'Không thể kết nối Gemini API.',
+    };
+  }
 }
 
 export function cleanAudioMimeType(mimeType: string): string {
@@ -235,59 +308,77 @@ async function callGeminiGenerateContent(params: {
     ? [cachedWorkingModel, ...GEMINI_MODEL_CANDIDATES.filter((m) => m !== cachedWorkingModel)]
     : [...GEMINI_MODEL_CANDIDATES];
 
-  let response: Response | null = null;
-  let lastErrorText = '';
-  let lastStatus = 0;
+  const tryModels = async (
+    models: string[]
+  ): Promise<{ response: Response | null; status: number; errorText: string; handled: boolean }> => {
+    let localStatus = 0;
+    let localErr = '';
 
-  for (const model of orderedModels) {
-    let attemptRes = await callGeminiSingleAttempt({
-      apiKey: trimmedKey,
-      model,
-      parts,
-      temperature,
-      includeThinkingBudget: true,
-      responseMimeType,
-      timeoutMs,
-    });
+    for (const model of models) {
+      let attemptRes = await callGeminiSingleAttempt({
+        apiKey: trimmedKey,
+        model,
+        parts,
+        temperature,
+        includeThinkingBudget: true,
+        responseMimeType,
+        timeoutMs,
+      });
 
-    // Một số model Gemini thế hệ mới (3.5/3.8) không còn nhận tham số temperature hoặc thinkingBudget -> thử lại với config tối giản
-    if (attemptRes.status === 400) {
-      const errBody = await attemptRes.text();
-      if (/temperature|thinking|unknown name|unsupported/i.test(errBody)) {
-        attemptRes = await callGeminiSingleAttempt({
-          apiKey: trimmedKey,
-          model,
-          parts,
-          includeThinkingBudget: false,
-          responseMimeType,
-          timeoutMs,
-        });
-      } else {
-        lastStatus = attemptRes.status;
-        lastErrorText = errBody;
-        response = attemptRes;
-        break;
+      // Một số model Gemini thế hệ mới (3.5/3.8) không còn nhận tham số temperature hoặc thinkingBudget -> thử lại với config tối giản
+      if (attemptRes.status === 400) {
+        const errBody = await attemptRes.text();
+        if (/temperature|thinking|unknown name|unsupported/i.test(errBody)) {
+          attemptRes = await callGeminiSingleAttempt({
+            apiKey: trimmedKey,
+            model,
+            parts,
+            includeThinkingBudget: false,
+            responseMimeType,
+            timeoutMs,
+          });
+        } else {
+          return { response: attemptRes, status: attemptRes.status, errorText: errBody, handled: true };
+        }
       }
-    }
 
-    if (attemptRes.status === 404) {
-      lastStatus = 404;
-      lastErrorText = await attemptRes.text();
-      if (cachedWorkingModel === model) {
-        cachedWorkingModel = null;
+      if (attemptRes.status === 404) {
+        localStatus = 404;
+        localErr = await attemptRes.text();
+        if (cachedWorkingModel === model) {
+          cachedWorkingModel = null;
+        }
+        continue;
       }
-      continue;
+
+      if (attemptRes.ok) {
+        cachedWorkingModel = model;
+        return { response: attemptRes, status: attemptRes.status, errorText: '', handled: true };
+      }
+
+      return {
+        response: attemptRes,
+        status: attemptRes.status,
+        errorText: await attemptRes.text(),
+        handled: true,
+      };
     }
 
-    response = attemptRes;
-    if (attemptRes.ok) {
-      cachedWorkingModel = model;
-    } else {
-      lastStatus = attemptRes.status;
-      lastErrorText = await attemptRes.text();
+    return { response: null, status: localStatus, errorText: localErr, handled: false };
+  };
+
+  let attempt = await tryModels(orderedModels);
+  if (!attempt.handled && attempt.status === 404) {
+    const discovered = await discoverAvailableGeminiModels(trimmedKey);
+    const extraModels = discovered.filter((m) => !orderedModels.includes(m));
+    if (extraModels.length > 0) {
+      attempt = await tryModels(extraModels.slice(0, 5));
     }
-    break;
   }
+
+  const response = attempt.response;
+  const lastStatus = attempt.status;
+  const lastErrorText = attempt.errorText;
 
   if (!response || !response.ok) {
     const status = response ? lastStatus || response.status : lastStatus;
