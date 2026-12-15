@@ -325,6 +325,10 @@ async function callGeminiGenerateContent(params: {
         timeoutMs,
       });
 
+      if (!attemptRes) {
+        break;
+      }
+
       // Một số model Gemini thế hệ mới (3.5/3.8) không còn nhận tham số temperature hoặc thinkingBudget -> thử lại với config tối giản
       if (attemptRes.status === 400) {
         const errBody = await attemptRes.text();
@@ -337,13 +341,14 @@ async function callGeminiGenerateContent(params: {
             responseMimeType,
             timeoutMs,
           });
+          if (!attemptRes) break;
         } else {
           return { response: attemptRes, status: attemptRes.status, errorText: errBody, handled: true };
         }
       }
 
-      if (attemptRes.status === 404) {
-        localStatus = 404;
+      if (attemptRes.status === 404 || attemptRes.status === 503 || attemptRes.status === 500) {
+        localStatus = attemptRes.status;
         localErr = await attemptRes.text();
         if (cachedWorkingModel === model) {
           cachedWorkingModel = null;
@@ -368,7 +373,10 @@ async function callGeminiGenerateContent(params: {
   };
 
   let attempt = await tryModels(orderedModels);
-  if (!attempt.handled && attempt.status === 404) {
+  if (
+    !attempt.handled &&
+    (attempt.status === 404 || attempt.status === 503 || attempt.status === 500)
+  ) {
     const discovered = await discoverAvailableGeminiModels(trimmedKey);
     const extraModels = discovered.filter((m) => !orderedModels.includes(m));
     if (extraModels.length > 0) {
