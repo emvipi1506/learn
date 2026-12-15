@@ -1035,7 +1035,7 @@ ${numbered}`;
       });
       parsed = parseJsonSafe(rawText, 'lời bài hát');
     } catch (err) {
-      if (batch.length > 2 && isSplittableBatchError(err)) {
+      if (batch.length > 1 && isSplittableBatchError(err)) {
         const mid = Math.ceil(batch.length / 2);
         queue.unshift(batch.slice(0, mid), batch.slice(mid));
         totalBatches += 1;
@@ -1213,7 +1213,7 @@ ${numbered}`;
       });
       parsed = parseJsonSafe(rawText, 'hội thoại game');
     } catch (err) {
-      if (batch.length > 2 && isSplittableBatchError(err)) {
+      if (batch.length > 1 && isSplittableBatchError(err)) {
         const mid = Math.ceil(batch.length / 2);
         queue.unshift(batch.slice(0, mid), batch.slice(mid));
         totalBatches += 1;

@@ -943,4 +943,54 @@ describe('Gemini AI Parser & Security (gemini.ts)', () => {
       expect(res.lines[i].vi).toBe(`Bản dịch ${i}`);
     }
   });
+
+  it('analyzeMusicLyricsWithGemini chia nhỏ cả lô 2 câu xuống 1 câu khi gặp RECITATION', async () => {
+    const lines = [
+      { id: 'pf_a', startSec: 0, en: "Can't read my poker face" },
+      { id: 'pf_b', startSec: 3, en: "She's got me like nobody" },
+    ];
+
+    let call = 0;
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      call += 1;
+      if (call === 1) {
+        return {
+          ok: true,
+          json: async () => ({
+            candidates: [{ finishReason: 'RECITATION', content: { parts: [] } }],
+          }),
+        };
+      }
+      const idx = call - 2;
+      return {
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      lines: [{ index: idx, vi: `Dịch đơn ${idx}` }],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await analyzeMusicLyricsWithGemini({
+      apiKey: 'AIza-recitation-2-to-1',
+      title: 'Poker Face',
+      artist: 'Lady Gaga',
+      lines,
+    });
+    expect(call).toBe(3);
+    expect(res.lines[0].vi).toBe('Dịch đơn 0');
+    expect(res.lines[1].vi).toBe('Dịch đơn 1');
+  });
 });
