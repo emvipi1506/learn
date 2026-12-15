@@ -583,8 +583,16 @@ async function callGeminiGenerateContent(params: {
       throw new Error('Gemini API Key không hợp lệ hoặc chưa được cấp quyền. Hãy kiểm tra lại trong mục Cài đặt.');
     }
     if (status === 400) {
+      let shortDetail = '';
+      try {
+        const parsedErr = JSON.parse(errText) as { error?: { message?: string } };
+        shortDetail = parsedErr?.error?.message?.trim() || '';
+      } catch {
+        shortDetail = errText.replace(/\s+/g, ' ').trim();
+      }
+      const suffix = shortDetail ? ` — ${shortDetail.slice(0, 140)}` : '. Hãy thử thu lại hoặc gõ transcript.';
       throw new Error(
-        'Yêu cầu hoặc định dạng âm thanh gửi lên Gemini AI chưa hợp lệ (400). Hãy thử thu lại hoặc gõ transcript.'
+        `Yêu cầu hoặc định dạng âm thanh gửi lên Gemini AI chưa hợp lệ (400)${suffix}`
       );
     }
     if (status === 404) {
