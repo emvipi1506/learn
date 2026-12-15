@@ -62,6 +62,7 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
   const [loopRange, setLoopRange] = useState<{ lineId: string; startSec: number; endSec: number } | null>(null);
 
   const [aiLoading, setAiLoading] = useState(false);
+  const [aiProgressText, setAiProgressText] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -240,40 +241,57 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
     );
   };
 
-  const handleAnalyzeWithGemini = async () => {
+  const runAnalyzeScene = async (targetScene: GameScene) => {
     setAiError(null);
     setNotice(null);
     if (!geminiApiKey.trim()) {
       setAiError('Bạn chưa nhập Gemini API Key. Hãy vào mục Tài Khoản & AI để cấu hình.');
       return;
     }
-    if (!scene.lines.length) {
+    if (!targetScene.lines.length) {
       setAiError('Cảnh này chưa có câu thoại để phân tích.');
       return;
     }
     setAiLoading(true);
+    setAiProgressText('Đang kết nối Gemini AI...');
     try {
       const result = await analyzeGameDialogueWithGemini({
         apiKey: geminiApiKey,
-        gameTitle: scene.gameTitle,
-        sceneTitle: scene.sceneTitle,
-        lines: scene.lines,
+        gameTitle: targetScene.gameTitle,
+        sceneTitle: targetScene.sceneTitle,
+        lines: targetScene.lines,
+        onProgress: ({ completedBatches, totalBatches, lines: partialLines, vocab: partialVocab }) => {
+          setAiProgressText(`Đang phân vai & dịch phần ${completedBatches}/${totalBatches}...`);
+          const partialScene: GameScene = {
+            ...targetScene,
+            lines: partialLines,
+            vocab: partialVocab.length > 0 ? partialVocab : targetScene.vocab,
+            aiAnalyzed: completedBatches >= totalBatches,
+            isCustom: true,
+          };
+          upsertCustomGameScene(partialScene);
+        },
       });
       const updated: GameScene = {
-        ...scene,
+        ...targetScene,
         lines: result.lines,
-        vocab: result.vocab.length > 0 ? result.vocab : scene.vocab,
+        vocab: result.vocab.length > 0 ? result.vocab : targetScene.vocab,
         aiAnalyzed: true,
         isCustom: true,
       };
       upsertCustomGameScene(updated);
       setSelectedId(updated.id);
-      setNotice('Gemini AI đã phân vai nhân vật, dịch sắc thái & lưu cache đồng bộ!');
+      setNotice('Gemini AI đã phân vai nhân vật, dịch FULL sắc thái & lưu cache đồng bộ!');
     } catch (err) {
       setAiError(err instanceof Error ? err.message : 'Lỗi khi gọi Gemini AI.');
     } finally {
       setAiLoading(false);
+      setAiProgressText(null);
     }
+  };
+
+  const handleAnalyzeWithGemini = () => {
+    void runAnalyzeScene(scene);
   };
 
   const handleSubtitleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -350,11 +368,15 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
     setNewYoutubeUrl('');
     setNewTranscript('');
     setYtFetchNotice(null);
-    setNotice(
-      parsedLines.length > 0
-        ? 'Đã thêm Cutscene mới! Bấm "Phân Vai & Giải Mã AI" để tự động nhận diện nhân vật & dịch nghĩa.'
-        : 'Đã lưu Cutscene từ YouTube! Bạn có thể xem video ngay và bổ sung transcript ở khung bên phải.'
-    );
+    if (parsedLines.length > 0 && geminiApiKey.trim()) {
+      void runAnalyzeScene(saved);
+    } else {
+      setNotice(
+        parsedLines.length > 0
+          ? 'Đã thêm Cutscene mới! Hãy nhập Gemini API Key ở mục Tài Khoản & AI rồi bấm "Phân Vai & Giải Mã AI".'
+          : 'Đã lưu Cutscene từ YouTube! Bạn có thể xem video ngay và bổ sung transcript ở khung bên phải.'
+      );
+    }
   };
 
   const handleSaveInlineTranscript = () => {
@@ -370,7 +392,11 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
     setSelectedId(saved.id);
     setShadowLineId(saved.lines[0]?.id || '');
     setInlineTranscriptDraft('');
-    setNotice('Đã cập nhật transcript! Bấm "Phân Vai & Giải Mã AI" để tự động nhận diện nhân vật & dịch nghĩa.');
+    if (geminiApiKey.trim()) {
+      void runAnalyzeScene(saved);
+    } else {
+      setNotice('Đã cập nhật transcript! Bấm "Phân Vai & Giải Mã AI" để tự động nhận diện nhân vật & dịch nghĩa.');
+    }
   };
 
   const handleCheckCloze = () => {
@@ -691,7 +717,11 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
 
             <div className="pt-2 border-t border-[#C5A059]/15 flex items-center justify-between gap-2">
               <span className="text-[11px] text-[#968D80]">
-                {scene.aiAnalyzed ? 'Đã phân vai & giải mã (Cache)' : 'Chưa phân tích AI'}
+                {aiLoading && aiProgressText
+                  ? aiProgressText
+                  : scene.aiAnalyzed
+                  ? 'Đã phân vai & giải mã (Cache)'
+                  : 'Chưa phân tích AI'}
               </span>
               <button
                 type="button"
@@ -700,7 +730,13 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
                 className="px-3 py-1.5 border border-[#C5A059]/45 bg-[#C5A059]/12 text-[#E2C88D] text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#C5A059]/20 cursor-pointer disabled:opacity-50"
               >
                 {aiLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                <span>{scene.aiAnalyzed ? 'Phân Tích Lại AI' : 'Phân Vai & Giải Mã AI'}</span>
+                <span>
+                  {aiLoading
+                    ? aiProgressText || 'Đang phân tích...'
+                    : scene.aiAnalyzed
+                    ? 'Phân Tích Lại AI'
+                    : 'Phân Vai & Giải Mã AI'}
+                </span>
               </button>
             </div>
           </div>

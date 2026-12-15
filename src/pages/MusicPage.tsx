@@ -62,6 +62,7 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
   const [loopRange, setLoopRange] = useState<{ lineId: string; startSec: number; endSec: number } | null>(null);
 
   const [aiLoading, setAiLoading] = useState(false);
+  const [aiProgressText, setAiProgressText] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -191,40 +192,57 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
     );
   };
 
-  const handleAnalyzeWithGemini = async () => {
+  const runAnalyzeTrack = async (targetTrack: MusicTrack) => {
     setAiError(null);
     setNotice(null);
     if (!geminiApiKey.trim()) {
       setAiError('Bạn chưa nhập Gemini API Key. Hãy vào mục Tài Khoản & AI để cấu hình.');
       return;
     }
-    if (!track.lines.length) {
+    if (!targetTrack.lines.length) {
       setAiError('Bài hát chưa có lời để phân tích.');
       return;
     }
     setAiLoading(true);
+    setAiProgressText('Đang kết nối Gemini AI...');
     try {
       const result = await analyzeMusicLyricsWithGemini({
         apiKey: geminiApiKey,
-        title: track.title,
-        artist: track.artist,
-        lines: track.lines,
+        title: targetTrack.title,
+        artist: targetTrack.artist,
+        lines: targetTrack.lines,
+        onProgress: ({ completedBatches, totalBatches, lines: partialLines, vocab: partialVocab }) => {
+          setAiProgressText(`Đang dịch phần ${completedBatches}/${totalBatches}...`);
+          const partialTrack: MusicTrack = {
+            ...targetTrack,
+            lines: partialLines,
+            vocab: partialVocab.length > 0 ? partialVocab : targetTrack.vocab,
+            aiAnalyzed: completedBatches >= totalBatches,
+            isCustom: true,
+          };
+          upsertCustomMusicTrack(partialTrack);
+        },
       });
       const updatedTrack: MusicTrack = {
-        ...track,
+        ...targetTrack,
         lines: result.lines,
-        vocab: result.vocab.length > 0 ? result.vocab : track.vocab,
+        vocab: result.vocab.length > 0 ? result.vocab : targetTrack.vocab,
         aiAnalyzed: true,
         isCustom: true,
       };
       upsertCustomMusicTrack(updatedTrack);
       setSelectedId(updatedTrack.id);
-      setNotice('Đã phân tích xong lời bài hát, slang & từ vựng và lưu cache đồng bộ!');
+      setNotice('Đã phân tích FULL lời bài hát, slang & từ vựng và lưu cache đồng bộ!');
     } catch (err) {
       setAiError(err instanceof Error ? err.message : 'Lỗi khi gọi Gemini AI.');
     } finally {
       setAiLoading(false);
+      setAiProgressText(null);
     }
+  };
+
+  const handleAnalyzeWithGemini = () => {
+    void runAnalyzeTrack(track);
   };
 
   const handleSearchLrclib = async () => {
@@ -342,11 +360,15 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
     setNewYoutubeUrl('');
     setNewRawLyrics('');
     setLrclibResults([]);
-    setNotice(
-      parsedLines.length > 0
-        ? 'Đã thêm bài hát mới! Bạn có thể bấm "Phân Tích AI (1 lần)" để dịch nghĩa & rút trích từ vựng.'
-        : 'Đã lưu bài hát từ YouTube! Bạn có thể nghe nhạc ngay hoặc dán thêm lời ở khung bên phải.'
-    );
+    if (parsedLines.length > 0 && geminiApiKey.trim()) {
+      void runAnalyzeTrack(saved);
+    } else {
+      setNotice(
+        parsedLines.length > 0
+          ? 'Đã thêm bài hát mới! Hãy nhập Gemini API Key ở mục Tài Khoản & AI rồi bấm "Phân Tích AI (1 lần)".'
+          : 'Đã lưu bài hát từ YouTube! Bạn có thể nghe nhạc ngay hoặc dán thêm lời ở khung bên phải.'
+      );
+    }
   };
 
   const handleSaveInlineLyrics = () => {
@@ -361,7 +383,11 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
     const saved = upsertCustomMusicTrack(updated);
     setSelectedId(saved.id);
     setInlineLyricsDraft('');
-    setNotice('Đã cập nhật lời bài hát! Bạn có thể bấm "Phân Tích AI (1 lần)" để dịch & rút từ vựng.');
+    if (geminiApiKey.trim()) {
+      void runAnalyzeTrack(saved);
+    } else {
+      setNotice('Đã cập nhật lời bài hát! Bạn có thể bấm "Phân Tích AI (1 lần)" để dịch & rút từ vựng.');
+    }
   };
 
   const handleCheckCloze = () => {
@@ -634,7 +660,11 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
 
             <div className="pt-2 border-t border-[#C5A059]/15 flex items-center justify-between gap-2">
               <span className="text-[11px] text-[#968D80]">
-                {track.aiAnalyzed ? 'Đã có bản dịch & slang (Cache)' : 'Chưa phân tích AI'}
+                {aiLoading && aiProgressText
+                  ? aiProgressText
+                  : track.aiAnalyzed
+                  ? 'Đã có bản dịch & slang (Cache)'
+                  : 'Chưa phân tích AI'}
               </span>
               <button
                 type="button"
@@ -643,7 +673,13 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
                 className="px-3 py-1.5 border border-[#C5A059]/45 bg-[#C5A059]/12 text-[#E2C88D] text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#C5A059]/20 cursor-pointer disabled:opacity-50"
               >
                 {aiLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                <span>{track.aiAnalyzed ? 'Phân Tích Lại AI' : 'Phân Tích AI (1 lần)'}</span>
+                <span>
+                  {aiLoading
+                    ? aiProgressText || 'Đang phân tích...'
+                    : track.aiAnalyzed
+                    ? 'Phân Tích Lại AI'
+                    : 'Phân Tích AI (1 lần)'}
+                </span>
               </button>
             </div>
           </div>
