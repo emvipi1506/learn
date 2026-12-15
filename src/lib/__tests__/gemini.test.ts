@@ -217,32 +217,8 @@ describe('Gemini AI Parser & Security (gemini.ts)', () => {
     expect(cleanAudioMimeType('')).toBe('audio/webm');
   });
 
-  it('phân biệt lỗi HTTP 400 / 401 / 429 / 503 và API_KEY_INVALID thay vì gộp chung', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 400,
-        text: async () => 'Invalid audio payload',
-      })
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 400,
-        text: async () => '{"error":{"status":"INVALID_ARGUMENT","message":"API key not valid"}}',
-      })
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 429,
-        text: async () => 'Quota exceeded',
-      })
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 503,
-        text: async () => 'Service unavailable',
-      });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const call = () =>
+  it('phân biệt lỗi HTTP 400 (text vs audio) / 401 / 429 / 503 và API_KEY_INVALID thay vì gộp chung', async () => {
+    const callWriting = () =>
       evaluateWithGemini({
         apiKey: 'AIza-test',
         skill: 'writing',
@@ -251,10 +227,64 @@ describe('Gemini AI Parser & Security (gemini.ts)', () => {
         userResponse: 'Enough words for writing evaluation test.',
       });
 
-    await expect(call()).rejects.toThrow(/định dạng âm thanh.*400/i);
-    await expect(call()).rejects.toThrow(/API Key không hợp lệ/i);
-    await expect(call()).rejects.toThrow(/hạn mức.*429/i);
-    await expect(call()).rejects.toThrow(/quá tải.*503/i);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 400,
+        text: async () => '{"error":{"message":"Invalid JSON payload"}}',
+      })
+    );
+    await expect(callWriting()).rejects.toThrow(/Yêu cầu gửi lên Gemini AI chưa hợp lệ \(400\).*Invalid JSON payload/i);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 400,
+        text: async () => 'Invalid audio payload',
+      })
+    );
+    await expect(
+      evaluateWithGemini({
+        apiKey: 'AIza-test',
+        skill: 'speaking',
+        promptTitle: 'Test',
+        promptText: 'Prompt',
+        userResponse: '',
+        audioBlob: new Blob(['fake-audio'], { type: 'audio/webm' }),
+      })
+    ).rejects.toThrow(/định dạng âm thanh.*400.*Invalid audio payload/i);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 400,
+        text: async () => '{"error":{"status":"INVALID_ARGUMENT","message":"API key not valid"}}',
+      })
+    );
+    await expect(callWriting()).rejects.toThrow(/API Key không hợp lệ/i);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 429,
+        text: async () => 'Quota exceeded',
+      })
+    );
+    await expect(callWriting()).rejects.toThrow(/hạn mức.*429/i);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 503,
+        text: async () => 'Service unavailable',
+      })
+    );
+    await expect(callWriting()).rejects.toThrow(/quá tải.*503/i);
   });
 
   it('bắt lỗi response.json() hỏng và kiểm tra promptFeedback.blockReason / finishReason', async () => {
@@ -643,19 +673,14 @@ describe('Gemini AI Parser & Security (gemini.ts)', () => {
     expect(extractSupabaseErrorMessage(undefined)).toBe('');
   });
 
-  it('xử lý chuỗi lỗi 400 thinkingConfig -> 400 JSON mode bằng cách tự gỡ responseMimeType và thành công', async () => {
+  it('không gửi thinkingConfig ở lần gọi đầu tiên, tự gỡ responseMimeType khi gặp 400 và thành công', async () => {
     let calls = 0;
+    const seenThinkingConfigs: unknown[] = [];
     const fetchMock = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
       calls += 1;
       const body = JSON.parse(String(init?.body || '{}'));
       const cfg = body.generationConfig || {};
-      if (cfg.thinkingConfig) {
-        return {
-          ok: false,
-          status: 400,
-          text: async () => 'Invalid JSON payload: Unknown name "thinkingConfig"',
-        };
-      }
+      seenThinkingConfigs.push(cfg.thinkingConfig);
       if (cfg.responseMimeType) {
         return {
           ok: false,
@@ -696,7 +721,155 @@ describe('Gemini AI Parser & Security (gemini.ts)', () => {
       userTranscript: 'Hello there.',
     });
     expect(res.clarityScore).toBe(88);
-    expect(calls).toBe(3);
+    expect(calls).toBe(2);
+    expect(seenThinkingConfigs).toEqual([undefined, undefined]);
+  });
+
+  it('ưu tiên gemini-2.5-flash-lite và chuyển sang model kế tiếp khi model đầu lỗi 400 (không phải API key/chặn vùng)', async () => {
+    const calledUrls: string[] = [];
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      calledUrls.push(url);
+      if (url.includes('gemini-2.5-flash-lite')) {
+        return {
+          ok: false,
+          status: 400,
+          text: async () => '{"error":{"message":"Bad request on flash-lite"}}',
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      clarityScore: 90,
+                      transcriptEn: 'Hello.',
+                      pronunciationVi: 'Tốt.',
+                      intonationVi: 'Tự nhiên.',
+                      tipVi: 'Giữ nguyên.',
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await evaluateShadowingWithGemini({
+      apiKey: 'AIza-fallback-400',
+      speaker: 'Arthur',
+      targetLineEn: 'Hello.',
+      userTranscript: 'Hello.',
+    });
+    expect(res.clarityScore).toBe(90);
+    // 2 lần thử trên gemini-2.5-flash-lite (có và không responseMimeType), rồi chuyển sang gemini-2.5-flash
+    expect(calledUrls).toHaveLength(3);
+    expect(calledUrls[0]).toContain('gemini-2.5-flash-lite');
+    expect(calledUrls[1]).toContain('gemini-2.5-flash-lite');
+    expect(calledUrls[2]).toContain('gemini-2.5-flash');
+  });
+
+  it('dừng ngay lập tức khi 400 là lỗi chặn vùng và hiển thị chi tiết thật từ Google', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 400,
+      text: async () => '{"error":{"message":"User location is not supported for the API use."}}',
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      evaluateShadowingWithGemini({
+        apiKey: 'AIza-region-block',
+        speaker: 'Arthur',
+        targetLineEn: 'Hello.',
+        userTranscript: 'Hello.',
+      })
+    ).rejects.toThrow(/Yêu cầu gửi lên Gemini AI chưa hợp lệ \(400\) — User location is not supported for the API use\./);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('analyzeMusicLyricsWithGemini tự chia nhỏ batch khi gặp lỗi RECITATION', async () => {
+    const lines = Array.from({ length: 8 }, (_, i) => ({
+      id: `pf_${i}`,
+      startSec: i * 2,
+      en: `Poker face line ${i}`,
+    }));
+
+    let call = 0;
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      call += 1;
+      if (call === 1) {
+        return {
+          ok: true,
+          json: async () => ({
+            candidates: [{ finishReason: 'RECITATION', content: { parts: [] } }],
+          }),
+        };
+      }
+      if (call === 2) {
+        return {
+          ok: true,
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        lines: Array.from({ length: 4 }, (_, idx) => ({
+                          index: idx,
+                          vi: `Dịch ${idx}`,
+                        })),
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      lines: Array.from({ length: 4 }, (_, idx) => ({
+                        index: 4 + idx,
+                        vi: `Dịch ${4 + idx}`,
+                      })),
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await analyzeMusicLyricsWithGemini({
+      apiKey: 'AIza-recitation-split',
+      title: 'Poker Face',
+      artist: 'Lady Gaga',
+      lines,
+    });
+    expect(call).toBe(3);
+    for (let i = 0; i < 8; i++) {
+      expect(res.lines[i].vi).toBe(`Dịch ${i}`);
+    }
   });
 
   it('analyzeMusicLyricsWithGemini map chính xác khi AI đánh lại index 1-based (1..N) ở lô b >= 1', async () => {

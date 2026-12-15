@@ -8,12 +8,12 @@ import type {
 
 const GEMINI_KEY_STORAGE = 'grimoire_gemini_api_key';
 const GEMINI_MODEL_CANDIDATES = [
-  'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite',
-  'gemini-flash-lite-latest',
   'gemini-2.5-flash-lite',
-  'gemini-3.8-flash',
   'gemini-2.5-flash',
+  'gemini-flash-lite-latest',
+  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
 ] as const;
 
 type GeminiEndpointMode = 'ai-studio' | 'vertex-express';
@@ -302,7 +302,6 @@ async function callGeminiSingleAttempt(params: {
   model: string;
   parts: Array<Record<string, unknown>>;
   temperature?: number;
-  includeThinkingBudget: boolean;
   responseMimeType?: string;
   timeoutMs: number;
   endpointMode: GeminiEndpointMode;
@@ -312,7 +311,6 @@ async function callGeminiSingleAttempt(params: {
     model,
     parts,
     temperature,
-    includeThinkingBudget,
     responseMimeType,
     timeoutMs,
     endpointMode,
@@ -324,9 +322,6 @@ async function callGeminiSingleAttempt(params: {
     const generationConfig: Record<string, unknown> = {};
     if (typeof temperature === 'number') {
       generationConfig.temperature = temperature;
-    }
-    if (includeThinkingBudget) {
-      generationConfig.thinkingConfig = { thinkingBudget: 0 };
     }
     if (responseMimeType) {
       generationConfig.responseMimeType = responseMimeType;
@@ -379,8 +374,8 @@ async function callGeminiGenerateContent(params: {
     ? [cachedWorkingModel, ...GEMINI_MODEL_CANDIDATES.filter((m) => m !== cachedWorkingModel)]
     : [...GEMINI_MODEL_CANDIDATES];
 
-  const isConfigUnsupportedError = (errBody: string) =>
-    /responseMimeType|JSON mode|temperature|thinking|budget|unknown name|unsupported|invalid json payload|cannot find field|deprecated|not allowed|not enabled/i.test(
+  const isFatal400Error = (errBody: string) =>
+    /api_key_invalid|api key not valid|api_key_not_found|api key expired|user location is not supported|location is not supported|not available in your country|country.*not supported/i.test(
       errBody
     );
 
@@ -393,12 +388,11 @@ async function callGeminiGenerateContent(params: {
     let hadTimeout = false;
 
     for (const model of models) {
-      let attemptRes = await callGeminiSingleAttempt({
+      const attemptRes = await callGeminiSingleAttempt({
         apiKey: trimmedKey,
         model,
         parts,
         temperature,
-        includeThinkingBudget: true,
         responseMimeType,
         timeoutMs,
         endpointMode,
@@ -416,92 +410,98 @@ async function callGeminiGenerateContent(params: {
         continue;
       }
 
-      // Một số model Gemini thế hệ mới (3.5/3.8) hoặc model không hỗ trợ JSON mode / thinkingBudget -> thử bỏ config thừa hoặc chuyển model
+      // Khi gặp 400 (không phải lỗi sai API Key hay bị chặn vùng), tự động thử lại bỏ responseMimeType rồi chuyển sang model kế tiếp
       if (attemptRes.status === 400) {
         const errBody = await attemptRes.text();
-        if (isConfigUnsupportedError(errBody)) {
-          let dropMimeType = /responseMimeType|JSON mode/i.test(errBody);
-          attemptRes = await callGeminiSingleAttempt({
+        if (isFatal400Error(errBody)) {
+          return { response: attemptRes, status: attemptRes.status, errorText: errBody, handled: true, timedOut: false };
+        }
+
+        if (responseMimeType) {
+          const retryRes = await callGeminiSingleAttempt({
             apiKey: trimmedKey,
             model,
             parts,
-            includeThinkingBudget: false,
-            responseMimeType: dropMimeType ? undefined : responseMimeType,
+            temperature,
+            responseMimeType: undefined,
             timeoutMs,
             endpointMode,
           });
-          if (!attemptRes) break;
-          if (attemptRes === 'TIMEOUT') {
+          if (!retryRes) break;
+          if (retryRes === 'TIMEOUT') {
             hadTimeout = true;
             if (cachedWorkingModel === model) {
               cachedWorkingModel = null;
             }
             continue;
           }
-          if (attemptRes.status === 400) {
-            const retryErrBody = await attemptRes.text();
-            if (!dropMimeType && responseMimeType && /responseMimeType|JSON mode/i.test(retryErrBody)) {
-              dropMimeType = true;
-              attemptRes = await callGeminiSingleAttempt({
-                apiKey: trimmedKey,
-                model,
-                parts,
-                includeThinkingBudget: false,
-                responseMimeType: undefined,
-                timeoutMs,
-                endpointMode,
-              });
-              if (!attemptRes) break;
-              if (attemptRes === 'TIMEOUT') {
-                hadTimeout = true;
-                if (cachedWorkingModel === model) {
-                  cachedWorkingModel = null;
-                }
-                continue;
-              }
-              if (attemptRes.status === 400) {
-                const thirdErrBody = await attemptRes.text();
-                if (isConfigUnsupportedError(thirdErrBody)) {
-                  localStatus = localStatus || 400;
-                  localErr = localErr || thirdErrBody;
-                  if (cachedWorkingModel === model) {
-                    cachedWorkingModel = null;
-                  }
-                  continue;
-                }
-                return {
-                  response: attemptRes,
-                  status: attemptRes.status,
-                  errorText: thirdErrBody,
-                  handled: true,
-                  timedOut: false,
-                };
-              }
-            } else if (isConfigUnsupportedError(retryErrBody)) {
-              localStatus = localStatus || 400;
-              localErr = localErr || retryErrBody;
-              if (cachedWorkingModel === model) {
-                cachedWorkingModel = null;
-              }
-              continue;
-            } else {
-              return {
-                response: attemptRes,
-                status: attemptRes.status,
-                errorText: retryErrBody,
-                handled: true,
-                timedOut: false,
-              };
-            }
+          if (retryRes.ok) {
+            cachedWorkingModel = model;
+            cachedEndpointMode = endpointMode;
+            return { response: retryRes, status: retryRes.status, errorText: '', handled: true, timedOut: false };
           }
-        } else {
-          return { response: attemptRes, status: attemptRes.status, errorText: errBody, handled: true, timedOut: false };
+          if (retryRes.status === 400) {
+            const retryErrBody = await retryRes.text();
+            if (isFatal400Error(retryErrBody)) {
+              return { response: retryRes, status: retryRes.status, errorText: retryErrBody, handled: true, timedOut: false };
+            }
+            if (!localStatus || localStatus === 404) {
+              localStatus = 400;
+              localErr = retryErrBody || errBody;
+            }
+            if (cachedWorkingModel === model) {
+              cachedWorkingModel = null;
+            }
+            continue;
+          }
+          if (retryRes.status === 404 || retryRes.status === 503 || retryRes.status === 500) {
+            const retryErrBody = await retryRes.text();
+            if (!localStatus || localStatus === 404) {
+              localStatus = 400;
+              localErr = errBody || retryErrBody;
+            }
+            if (cachedWorkingModel === model) {
+              cachedWorkingModel = null;
+            }
+            continue;
+          }
+          return {
+            response: retryRes,
+            status: retryRes.status,
+            errorText: await retryRes.text(),
+            handled: true,
+            timedOut: false,
+          };
         }
+
+        if (!localStatus || localStatus === 404) {
+          localStatus = 400;
+          localErr = errBody;
+        }
+        if (cachedWorkingModel === model) {
+          cachedWorkingModel = null;
+        }
+        continue;
       }
 
-      if (attemptRes.status === 404 || attemptRes.status === 503 || attemptRes.status === 500) {
-        localStatus = attemptRes.status;
-        localErr = await attemptRes.text();
+      if (attemptRes.status === 404) {
+        const err404 = await attemptRes.text();
+        if (!localStatus) {
+          localStatus = 404;
+          localErr = err404;
+        }
+        if (cachedWorkingModel === model) {
+          cachedWorkingModel = null;
+        }
+        continue;
+      }
+
+      if (attemptRes.status === 503 || attemptRes.status === 500) {
+        const errServer = await attemptRes.text();
+        if (!localStatus || localStatus === 404) {
+          localStatus = attemptRes.status;
+          localErr = errServer;
+        }
         if (cachedWorkingModel === model) {
           cachedWorkingModel = null;
         }
@@ -557,7 +557,8 @@ async function callGeminiGenerateContent(params: {
     const extraModels = discovered.filter((m) => !orderedModels.includes(m));
     if (extraModels.length > 0) {
       const retryAttempt = await tryModels(extraModels.slice(0, 4), activeEndpointMode);
-      const round1HadRealServerError = attempt.timedOut || attempt.status === 503 || attempt.status === 500;
+      const round1HadRealServerError =
+        attempt.timedOut || attempt.status === 400 || attempt.status === 503 || attempt.status === 500;
       const round2Only404 = !retryAttempt.handled && !retryAttempt.timedOut && retryAttempt.status === 404;
       if (retryAttempt.handled || !(round1HadRealServerError && round2Only404)) {
         attempt = retryAttempt;
@@ -588,15 +589,20 @@ async function callGeminiGenerateContent(params: {
     if (status === 400) {
       let shortDetail = '';
       try {
-        const parsedErr = JSON.parse(errText) as { error?: { message?: string } };
-        shortDetail = parsedErr?.error?.message?.trim() || '';
+        const parsedErr = JSON.parse(errText) as { error?: { message?: string; status?: string } };
+        shortDetail = parsedErr?.error?.message?.trim() || parsedErr?.error?.status?.trim() || '';
       } catch {
         shortDetail = errText.replace(/\s+/g, ' ').trim();
       }
-      const suffix = shortDetail ? ` — ${shortDetail.slice(0, 140)}` : '. Hãy thử thu lại hoặc gõ transcript.';
-      throw new Error(
-        `Yêu cầu hoặc định dạng âm thanh gửi lên Gemini AI chưa hợp lệ (400)${suffix}`
-      );
+      const hasAudioPart = parts.some((p) => Boolean(p && typeof p === 'object' && 'inlineData' in p));
+      const base400Msg = hasAudioPart
+        ? 'Yêu cầu hoặc định dạng âm thanh gửi lên Gemini AI chưa hợp lệ (400)'
+        : 'Yêu cầu gửi lên Gemini AI chưa hợp lệ (400)';
+      const fallbackHint = hasAudioPart
+        ? '. Hãy thử thu lại hoặc gõ transcript.'
+        : '. Vui lòng thử lại hoặc kiểm tra API Key trong Cài đặt.';
+      const suffix = shortDetail ? ` — ${shortDetail.slice(0, 280)}` : fallbackHint;
+      throw new Error(`${base400Msg}${suffix}`);
     }
     if (status === 404) {
       throw new Error(
@@ -915,7 +921,7 @@ function detectRelativeBatchMode(
 
 function isSplittableBatchError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err || '');
-  return /MAX_TOKENS|không phải JSON|định dạng JSON|Unexpected end/i.test(msg);
+  return /MAX_TOKENS|RECITATION|không phải JSON|định dạng JSON|Unexpected end/i.test(msg);
 }
 
 /**
@@ -1029,7 +1035,7 @@ ${numbered}`;
       });
       parsed = parseJsonSafe(rawText, 'lời bài hát');
     } catch (err) {
-      if (batch.length > 4 && isSplittableBatchError(err)) {
+      if (batch.length > 2 && isSplittableBatchError(err)) {
         const mid = Math.ceil(batch.length / 2);
         queue.unshift(batch.slice(0, mid), batch.slice(mid));
         totalBatches += 1;
@@ -1207,7 +1213,7 @@ ${numbered}`;
       });
       parsed = parseJsonSafe(rawText, 'hội thoại game');
     } catch (err) {
-      if (batch.length > 4 && isSplittableBatchError(err)) {
+      if (batch.length > 2 && isSplittableBatchError(err)) {
         const mid = Math.ceil(batch.length / 2);
         queue.unshift(batch.slice(0, mid), batch.slice(mid));
         totalBatches += 1;
