@@ -57,7 +57,7 @@ export function SettingsPage() {
 
   const [keyInput, setKeyInput] = useState(geminiApiKey);
   const [showKey, setShowKey] = useState(false);
-  const [keyNotice, setKeyNotice] = useState<string | null>(null);
+  const [keyNotice, setKeyNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [testingKey, setTestingKey] = useState(false);
   const [keyTestResult, setKeyTestResult] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -141,13 +141,15 @@ export function SettingsPage() {
     setKeyTestResult(null);
     const persisted = getSavedGeminiKey();
     if (trimmed && persisted !== trimmed) {
-      setKeyNotice(
-        'Trình duyệt đang chặn lưu cục bộ (chế độ Ẩn danh hoặc chặn bộ nhớ). Khóa chỉ giữ tạm trong phiên này.'
-      );
+      setKeyNotice({
+        ok: false,
+        text: 'Trình duyệt đang chặn lưu cục bộ (chế độ Ẩn danh hoặc chặn bộ nhớ). Khóa chỉ giữ tạm trong phiên này.',
+      });
     } else {
-      setKeyNotice(
-        trimmed ? 'Đã lưu Gemini API Key vào thiết bị.' : 'Đã xóa Gemini API Key khỏi thiết bị.'
-      );
+      setKeyNotice({
+        ok: true,
+        text: trimmed ? 'Đã lưu Gemini API Key vào thiết bị.' : 'Đã xóa Gemini API Key khỏi thiết bị.',
+      });
     }
     if (keyTimerRef.current !== null) {
       window.clearTimeout(keyTimerRef.current);
@@ -433,9 +435,12 @@ export function SettingsPage() {
             <div className="relative flex-1">
               <input
                 type={showKey ? 'text' : 'password'}
+                name="gemini-api-key"
+                autoComplete="off"
+                spellCheck={false}
                 value={keyInput}
                 onChange={(e) => setKeyInput(e.target.value)}
-                placeholder="Dán Gemini API Key (AIza...)"
+                placeholder="Dán Gemini API Key (AIza... hoặc AQ.Ab8...)"
                 className="w-full bg-[#090807] border border-[#C5A059]/25 focus:border-[#E2C88D] focus:outline-none px-3.5 py-2.5 pr-10 text-base sm:text-sm text-[#ECE6D8]"
               />
               <button
@@ -461,8 +466,13 @@ export function SettingsPage() {
           </div>
 
           {keyNotice && (
-            <p className="text-xs text-[#7BC2A0] flex items-center gap-1.5">
-              <Check className="w-4 h-4" /> {keyNotice}
+            <p className={`text-xs flex items-center gap-1.5 ${keyNotice.ok ? 'text-[#7BC2A0]' : 'text-[#F2B5BC]'}`}>
+              {keyNotice.ok ? (
+                <Check className="w-4 h-4 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+              )}
+              <span>{keyNotice.text}</span>
             </p>
           )}
           {keyTestResult && (

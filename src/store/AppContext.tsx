@@ -2,7 +2,7 @@
 // TypeScript React / AppContext.tsx / Browser PWA / Global State, Delta Cloud Sync & Band Ceiling
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabase';
+import { extractSupabaseErrorMessage, getSupabaseClient, isSupabaseConfigured } from '../lib/supabase';
 import { calculateNextSRS, createInitialSRS, type ReviewRating } from '../lib/srs';
 import { getSavedGeminiKey, saveGeminiKey } from '../lib/gemini';
 import { computeSyncDelta, hasAnySyncDelta } from '../lib/syncDiff';
@@ -341,7 +341,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const executeSinglePush = useCallback(async (userId: string, snapshot: PersistedState): Promise<boolean> => {
     if (!isSupabaseConfigured) return false;
     const supabase = await getSupabaseClient();
-    if (!supabase) return false;
+    if (!supabase) {
+      setSyncStatus('error');
+      setSyncMessage('Không thể khởi tạo kết nối Supabase (đang dùng bản lưu cục bộ)');
+      return false;
+    }
 
     const baseline =
       lastSyncedByUserRef.current?.userId === userId ? lastSyncedByUserRef.current.snapshot : null;
@@ -542,11 +546,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       );
       return true;
     } catch (err) {
-      const detail = err instanceof Error ? err.message : '';
+      const detail = extractSupabaseErrorMessage(err);
       setSyncStatus('error');
       setSyncMessage(
         detail
-          ? `Lỗi đồng bộ đám mây: ${detail.slice(0, 90)} (vẫn an toàn ở máy)`
+          ? `Lỗi đồng bộ đám mây: ${detail.slice(0, 140)} (vẫn an toàn ở máy)`
           : 'Lỗi đẩy dữ liệu đám mây (vẫn an toàn ở bộ nhớ máy)'
       );
       return false;
@@ -572,6 +576,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           while (current) {
             if (cloudUserIdRef.current !== current.userId) {
               queuedPushRef.current = null;
+              if (!cloudUserIdRef.current) {
+                setSyncStatus('local');
+                setSyncMessage('Chế độ Khách (Lưu trên thiết bị)');
+              } else {
+                setSyncStatus('local');
+              }
               break;
             }
             ok = await executeSinglePush(current.userId, current.snapshot);
@@ -653,7 +663,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
 
         const supabase = await getSupabaseClient();
-        if (!supabase) return;
+        if (!supabase) {
+          setSyncStatus('error');
+          setSyncMessage('Không thể khởi tạo kết nối Supabase (đang dùng bản lưu cục bộ)');
+          return;
+        }
 
         const today = getTodayStr();
         const [profileRes, lessonsRes, vocabRes, customRes, subsRes, dailyRes, mediaRes] = await Promise.all([
@@ -690,6 +704,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (cloudUserIdRef.current !== userId) {
+          if (!cloudUserIdRef.current) {
+            setSyncStatus('local');
+            setSyncMessage('Chế độ Khách (Lưu trên thiết bị)');
+          } else {
+            setSyncStatus('local');
+          }
           return;
         }
 
@@ -881,11 +901,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           );
         }
       } catch (err) {
-        const detail = err instanceof Error ? err.message : '';
+        const detail = extractSupabaseErrorMessage(err);
         setSyncStatus('error');
         setSyncMessage(
           detail
-            ? `Chưa đồng bộ được: ${detail.slice(0, 90)} (đang dùng bản máy)`
+            ? `Chưa đồng bộ được: ${detail.slice(0, 140)} (đang dùng bản máy)`
             : 'Chưa đồng bộ được đám mây (đang dùng bản lưu cục bộ)'
         );
       } finally {
@@ -910,6 +930,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
           const user = session?.user;
           if (user) {
+            cloudUserIdRef.current = user.id;
+            cloudUserEmailRef.current = user.email || null;
             setCloudUserId(user.id);
             setCloudUserEmail(user.email || null);
 

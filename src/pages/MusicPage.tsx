@@ -62,6 +62,7 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
   const [loopRange, setLoopRange] = useState<{ lineId: string; startSec: number; endSec: number } | null>(null);
 
   const [aiLoading, setAiLoading] = useState(false);
+  const [analyzingTrackId, setAnalyzingTrackId] = useState<string | null>(null);
   const [aiProgressText, setAiProgressText] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -85,6 +86,9 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
   const [clozeRewardedFor, setClozeRewardedFor] = useState<Record<string, boolean>>({});
 
   const playerRef = useRef<YouTubeSyncPlayerHandle | null>(null);
+  const selectedIdRef = useRef<string>(track?.id || selectedId);
+  selectedIdRef.current = track?.id || selectedId;
+  const analyzeRunIdRef = useRef<number>(0);
 
   const activeLineIndex = useMemo(() => {
     if (!track?.lines.length) return -1;
@@ -113,6 +117,7 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
   }, [customVocab]);
 
   const handleSelectTrack = (id: string) => {
+    selectedIdRef.current = id;
     setSelectedId(id);
     setLoopRange(null);
     setCurrentSec(0);
@@ -203,7 +208,12 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
       setAiError('Bài hát chưa có lời để phân tích.');
       return;
     }
+    const runId = ++analyzeRunIdRef.current;
+    const isViewingTarget = () =>
+      analyzeRunIdRef.current === runId && selectedIdRef.current === targetTrack.id;
+
     setAiLoading(true);
+    setAnalyzingTrackId(targetTrack.id);
     setAiProgressText('Đang kết nối Gemini AI...');
     try {
       const result = await analyzeMusicLyricsWithGemini({
@@ -211,8 +221,12 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
         title: targetTrack.title,
         artist: targetTrack.artist,
         lines: targetTrack.lines,
+        forceRetranslate: Boolean(targetTrack.aiAnalyzed),
+        existingVocab: targetTrack.vocab,
         onProgress: ({ completedBatches, totalBatches, lines: partialLines, vocab: partialVocab }) => {
-          setAiProgressText(`Đang dịch phần ${completedBatches}/${totalBatches}...`);
+          if (isViewingTarget()) {
+            setAiProgressText(`Đang dịch phần ${completedBatches}/${totalBatches}...`);
+          }
           const partialTrack: MusicTrack = {
             ...targetTrack,
             lines: partialLines,
@@ -231,13 +245,19 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
         isCustom: true,
       };
       upsertCustomMusicTrack(updatedTrack);
-      setSelectedId(updatedTrack.id);
-      setNotice('Đã phân tích FULL lời bài hát, slang & từ vựng và lưu cache đồng bộ!');
+      if (isViewingTarget()) {
+        setNotice('Đã phân tích FULL lời bài hát, slang & từ vựng và lưu cache đồng bộ!');
+      }
     } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'Lỗi khi gọi Gemini AI.');
+      if (isViewingTarget()) {
+        setAiError(err instanceof Error ? err.message : 'Lỗi khi gọi Gemini AI.');
+      }
     } finally {
-      setAiLoading(false);
-      setAiProgressText(null);
+      if (analyzeRunIdRef.current === runId) {
+        setAiLoading(false);
+        setAnalyzingTrackId(null);
+        setAiProgressText(null);
+      }
     }
   };
 
@@ -353,6 +373,7 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
       isCustom: true,
     };
     const saved = upsertCustomMusicTrack(created);
+    selectedIdRef.current = saved.id;
     setSelectedId(saved.id);
     setShowAddForm(false);
     setNewTitle('');
@@ -381,6 +402,7 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
       isCustom: true,
     };
     const saved = upsertCustomMusicTrack(updated);
+    selectedIdRef.current = saved.id;
     setSelectedId(saved.id);
     setInlineLyricsDraft('');
     if (geminiApiKey.trim()) {
@@ -660,7 +682,7 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
 
             <div className="pt-2 border-t border-[#C5A059]/15 flex items-center justify-between gap-2">
               <span className="text-[11px] text-[#968D80]">
-                {aiLoading && aiProgressText
+                {aiLoading && analyzingTrackId === track.id && aiProgressText
                   ? aiProgressText
                   : track.aiAnalyzed
                   ? 'Đã có bản dịch & slang (Cache)'
@@ -669,12 +691,16 @@ export function MusicPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
               <button
                 type="button"
                 onClick={handleAnalyzeWithGemini}
-                disabled={aiLoading}
+                disabled={aiLoading && analyzingTrackId === track.id}
                 className="px-3 py-1.5 border border-[#C5A059]/45 bg-[#C5A059]/12 text-[#E2C88D] text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#C5A059]/20 cursor-pointer disabled:opacity-50"
               >
-                {aiLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                {aiLoading && analyzingTrackId === track.id ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
                 <span>
-                  {aiLoading
+                  {aiLoading && analyzingTrackId === track.id
                     ? aiProgressText || 'Đang phân tích...'
                     : track.aiAnalyzed
                     ? 'Phân Tích Lại AI'

@@ -33,3 +33,30 @@ export function getSupabaseClient(): Promise<SupabaseClient | null> {
   }
   return clientPromise;
 }
+
+/**
+ * Trích xuất thông báo lỗi dễ đọc từ cả Error tiêu chuẩn lẫn PostgrestError
+ * (plain object `{ code, message, details, hint }` của Supabase).
+ */
+export function extractSupabaseErrorMessage(err: unknown): string {
+  if (!err) return '';
+  if (typeof err === 'string') return err.trim();
+  if (typeof err === 'object') {
+    const obj = err as { code?: unknown; message?: unknown; details?: unknown; hint?: unknown };
+    const code = typeof obj.code === 'string' && obj.code.trim() ? obj.code.trim() : '';
+    const message = typeof obj.message === 'string' && obj.message.trim() ? obj.message.trim() : '';
+    const details = typeof obj.details === 'string' && obj.details.trim() ? obj.details.trim() : '';
+    const hint = typeof obj.hint === 'string' && obj.hint.trim() ? obj.hint.trim() : '';
+
+    const parts: string[] = [];
+    if (message) parts.push(message);
+    if (details && details !== message) parts.push(details);
+    if (hint && hint !== message && hint !== details) parts.push(hint);
+
+    const joined = parts.join(' — ');
+    if (code && joined) return `[${code}] ${joined}`;
+    if (joined) return joined;
+    if (code) return `[${code}]`;
+  }
+  return '';
+}

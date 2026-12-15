@@ -128,6 +128,20 @@ create table if not exists public.user_media_items (
 );
 
 -- ============================================================================
+-- Cấp quyền truy cập schema & 7 bảng cho vai trò authenticated (chạy lại an toàn)
+-- ============================================================================
+grant usage on schema public to authenticated;
+grant select, insert, update, delete on table
+  public.profiles,
+  public.lesson_progress,
+  public.vocab_cards,
+  public.custom_vocab,
+  public.practice_submissions,
+  public.daily_logs,
+  public.user_media_items
+to authenticated;
+
+-- ============================================================================
 -- Bật Row Level Security (RLS) — Mỗi người dùng chỉ đọc/ghi dữ liệu của chính mình
 -- ============================================================================
 alter table public.profiles enable row level security;

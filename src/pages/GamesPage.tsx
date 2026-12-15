@@ -62,6 +62,7 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
   const [loopRange, setLoopRange] = useState<{ lineId: string; startSec: number; endSec: number } | null>(null);
 
   const [aiLoading, setAiLoading] = useState(false);
+  const [analyzingSceneId, setAnalyzingSceneId] = useState<string | null>(null);
   const [aiProgressText, setAiProgressText] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -92,6 +93,9 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
   const [shadowFeedback, setShadowFeedback] = useState<ShadowingFeedbackResult | null>(null);
 
   const playerRef = useRef<YouTubeSyncPlayerHandle | null>(null);
+  const selectedIdRef = useRef<string>(scene?.id || selectedId);
+  selectedIdRef.current = scene?.id || selectedId;
+  const analyzeRunIdRef = useRef<number>(0);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const activeStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
@@ -164,6 +168,7 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
 
   const handleSelectScene = (id: string) => {
     const target = allScenes.find((s) => s.id === id);
+    selectedIdRef.current = id;
     setSelectedId(id);
     setLoopRange(null);
     setCurrentSec(0);
@@ -252,7 +257,12 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
       setAiError('Cảnh này chưa có câu thoại để phân tích.');
       return;
     }
+    const runId = ++analyzeRunIdRef.current;
+    const isViewingTarget = () =>
+      analyzeRunIdRef.current === runId && selectedIdRef.current === targetScene.id;
+
     setAiLoading(true);
+    setAnalyzingSceneId(targetScene.id);
     setAiProgressText('Đang kết nối Gemini AI...');
     try {
       const result = await analyzeGameDialogueWithGemini({
@@ -260,8 +270,12 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
         gameTitle: targetScene.gameTitle,
         sceneTitle: targetScene.sceneTitle,
         lines: targetScene.lines,
+        forceRetranslate: Boolean(targetScene.aiAnalyzed),
+        existingVocab: targetScene.vocab,
         onProgress: ({ completedBatches, totalBatches, lines: partialLines, vocab: partialVocab }) => {
-          setAiProgressText(`Đang phân vai & dịch phần ${completedBatches}/${totalBatches}...`);
+          if (isViewingTarget()) {
+            setAiProgressText(`Đang phân vai & dịch phần ${completedBatches}/${totalBatches}...`);
+          }
           const partialScene: GameScene = {
             ...targetScene,
             lines: partialLines,
@@ -280,13 +294,19 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
         isCustom: true,
       };
       upsertCustomGameScene(updated);
-      setSelectedId(updated.id);
-      setNotice('Gemini AI đã phân vai nhân vật, dịch FULL sắc thái & lưu cache đồng bộ!');
+      if (isViewingTarget()) {
+        setNotice('Gemini AI đã phân vai nhân vật, dịch FULL sắc thái & lưu cache đồng bộ!');
+      }
     } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'Lỗi khi gọi Gemini AI.');
+      if (isViewingTarget()) {
+        setAiError(err instanceof Error ? err.message : 'Lỗi khi gọi Gemini AI.');
+      }
     } finally {
-      setAiLoading(false);
-      setAiProgressText(null);
+      if (analyzeRunIdRef.current === runId) {
+        setAiLoading(false);
+        setAnalyzingSceneId(null);
+        setAiProgressText(null);
+      }
     }
   };
 
@@ -360,6 +380,7 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
       isCustom: true,
     };
     const saved = upsertCustomGameScene(created);
+    selectedIdRef.current = saved.id;
     setSelectedId(saved.id);
     setShadowLineId(saved.lines[0]?.id || '');
     setShowAddForm(false);
@@ -389,6 +410,7 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
       isCustom: true,
     };
     const saved = upsertCustomGameScene(updated);
+    selectedIdRef.current = saved.id;
     setSelectedId(saved.id);
     setShadowLineId(saved.lines[0]?.id || '');
     setInlineTranscriptDraft('');
@@ -717,7 +739,7 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
 
             <div className="pt-2 border-t border-[#C5A059]/15 flex items-center justify-between gap-2">
               <span className="text-[11px] text-[#968D80]">
-                {aiLoading && aiProgressText
+                {aiLoading && analyzingSceneId === scene.id && aiProgressText
                   ? aiProgressText
                   : scene.aiAnalyzed
                   ? 'Đã phân vai & giải mã (Cache)'
@@ -726,12 +748,16 @@ export function GamesPage({ onNavigate }: { onNavigate: (tab: NavTab) => void })
               <button
                 type="button"
                 onClick={handleAnalyzeWithGemini}
-                disabled={aiLoading}
+                disabled={aiLoading && analyzingSceneId === scene.id}
                 className="px-3 py-1.5 border border-[#C5A059]/45 bg-[#C5A059]/12 text-[#E2C88D] text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#C5A059]/20 cursor-pointer disabled:opacity-50"
               >
-                {aiLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                {aiLoading && analyzingSceneId === scene.id ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
                 <span>
-                  {aiLoading
+                  {aiLoading && analyzingSceneId === scene.id
                     ? aiProgressText || 'Đang phân tích...'
                     : scene.aiAnalyzed
                     ? 'Phân Tích Lại AI'

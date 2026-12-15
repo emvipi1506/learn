@@ -1,14 +1,23 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  analyzeGameDialogueWithGemini,
+  analyzeMusicLyricsWithGemini,
   cleanAudioMimeType,
+  discoverAvailableGeminiModels,
+  evaluateShadowingWithGemini,
   evaluateWithGemini,
   extractJsonObject,
   parseAndNormalizeGeminiFeedback,
+  resetGeminiModelCache,
+  resolveBatchLineIndex,
+  testGeminiConnection,
   transcribeAudioWithGemini,
 } from '../gemini';
+import { extractSupabaseErrorMessage } from '../supabase';
 
 describe('Gemini AI Parser & Security (gemini.ts)', () => {
   afterEach(() => {
+    resetGeminiModelCache();
     vi.restoreAllMocks();
   });
 
@@ -290,5 +299,475 @@ describe('Gemini AI Parser & Security (gemini.ts)', () => {
     await expect(call()).rejects.toThrow(/bộ lọc an toàn/i);
     await expect(call()).rejects.toThrow(/MAX_TOKENS/i);
     await expect(call()).rejects.toThrow(/SAFETY/i);
+  });
+
+  it('discoverAvailableGeminiModels lọc bỏ gemma-, -image, learnlm, deep-research, -exp và ưu tiên flash-lite hơn flash', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        models: [
+          { name: 'models/gemma-3-27b-it', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-2.5-flash-image', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/learnlm-2.0-flash', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-deep-research', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-2.0-flash-exp', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-2.5-pro', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-2.5-flash-lite', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-3.1-flash-lite', supportedGenerationMethods: ['generateContent'] },
+        ],
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const models = await discoverAvailableGeminiModels('AIza-discover-test');
+    expect(models).not.toContain('gemma-3-27b-it');
+    expect(models).not.toContain('gemini-2.5-flash-image');
+    expect(models).not.toContain('learnlm-2.0-flash');
+    expect(models).not.toContain('gemini-deep-research');
+    expect(models).not.toContain('gemini-2.0-flash-exp');
+    expect(models).toEqual([
+      'gemini-3.1-flash-lite',
+      'gemini-2.5-flash-lite',
+      'gemini-2.5-flash',
+      'gemini-2.5-pro',
+    ]);
+  });
+
+  it('tự động fallback sang Vertex AI Express Mode khi dùng khóa AQ. bị 401/403 ở AI Studio', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes('generativelanguage.googleapis.com')) {
+        return {
+          ok: false,
+          status: 401,
+          text: async () => '{"error":{"message":"API key not valid"}}',
+        };
+      }
+      if (url.includes('aiplatform.googleapis.com/v1/publishers/google/models/')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            candidates: [{ content: { parts: [{ text: 'OK' }] } }],
+          }),
+        };
+      }
+      return { ok: false, status: 404, text: async () => 'Not found' };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await testGeminiConnection('AQ.Ab8RN6-fake-vertex-express-key');
+    expect(result.ok).toBe(true);
+    expect(result.message).toMatch(/Vertex Express/i);
+
+    const vertexCall = fetchMock.mock.calls.find(([u]) =>
+      String(u).startsWith('https://aiplatform.googleapis.com/v1/publishers/google/models/')
+    );
+    expect(vertexCall).toBeDefined();
+    const [, init] = vertexCall as [string, RequestInit];
+    expect((init.headers as Record<string, string>)['x-goog-api-key']).toBe('AQ.Ab8RN6-fake-vertex-express-key');
+  });
+
+  it('testGeminiConnection không gọi discovery lặp lại 2 lần và giữ lỗi 503 nếu vòng 2 chỉ trả 404', async () => {
+    let modelsEndpointCalls = 0;
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes('/v1beta/models?pageSize=')) {
+        modelsEndpointCalls += 1;
+        return {
+          ok: true,
+          json: async () => ({
+            models: [{ name: 'models/gemini-custom-extra', supportedGenerationMethods: ['generateContent'] }],
+          }),
+        };
+      }
+      if (url.includes('gemini-custom-extra')) {
+        return { ok: false, status: 404, text: async () => 'Model not found' };
+      }
+      return { ok: false, status: 503, text: async () => 'Service overloaded' };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await testGeminiConnection('AIza-no-double-discovery');
+    expect(res.ok).toBe(false);
+    expect(modelsEndpointCalls).toBe(1);
+    expect(res.message).toMatch(/503/);
+  });
+
+  it('evaluateShadowingWithGemini dùng parseJsonSafe báo lỗi tiếng Việt rõ ràng khi JSON hỏng', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        candidates: [{ content: { parts: [{ text: '{not valid json' }] } }],
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      evaluateShadowingWithGemini({
+        apiKey: 'AIza-shadow-test',
+        speaker: 'Arthur',
+        targetLineEn: "I guess I'm afraid.",
+        userTranscript: "I guess I'm afraid.",
+      })
+    ).rejects.toThrow(/chấm phát âm Shadowing.*định dạng JSON/i);
+  });
+
+  it('resolveBatchLineIndex ánh xạ chính xác index cục bộ 0..n-1 ở lô b >= 1 và không ghi đè lô 0', () => {
+    const batch1Indices = [20, 21, 22, 23, 24];
+    expect(resolveBatchLineIndex(0, 0, batch1Indices)).toBe(20);
+    expect(resolveBatchLineIndex(4, 4, batch1Indices)).toBe(24);
+    expect(resolveBatchLineIndex(22, 2, batch1Indices)).toBe(22);
+    expect(resolveBatchLineIndex(999, 1, batch1Indices)).toBe(21);
+    expect(resolveBatchLineIndex(undefined, 3, batch1Indices)).toBe(23);
+  });
+
+  it('analyzeMusicLyricsWithGemini map đúng batch b >= 1 khi AI đánh lại index từ 0, gom vocab nhiều lô, auto-split khi MAX_TOKENS và hỗ trợ resume', async () => {
+    const lines = Array.from({ length: 24 }, (_, i) => ({
+      id: `m_${i}`,
+      startSec: i * 3,
+      en: `English lyric line ${i}`,
+      // Giả lập 2 dòng đầu đã dịch từ lần trước để kiểm tra resume
+      ...(i < 2 ? { vi: `Bản dịch cũ ${i}` } : {}),
+    }));
+
+    // Còn 22 dòng chưa dịch (indices 2..23) -> Batch 1: 20 dòng (2..21), Batch 2: 2 dòng (22..23)
+    // Giả lập Batch 1 gặp MAX_TOKENS ở lần gọi đầu -> tự chia đôi thành 10 dòng (2..11) + 10 dòng (12..21)
+    let callCount = 0;
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return {
+          ok: true,
+          json: async () => ({
+            candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ text: '{"lines":[' }] } }],
+          }),
+        };
+      }
+      if (callCount === 2) {
+        // Nửa đầu của Batch 1 (indices 2..11), AI trả index cục bộ 0..9
+        return {
+          ok: true,
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        lines: Array.from({ length: 10 }, (_, idx) => ({
+                          index: idx,
+                          vi: `Dịch dòng ${2 + idx}`,
+                        })),
+                        vocab: [
+                          { word: 'hang in there', meaningVi: 'kiên trì lên', ipa: '', pos: 'idiom', exampleEn: 'Hang in there.', exampleVi: 'Kiên trì lên.' },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        };
+      }
+      if (callCount === 3) {
+        // Nửa sau của Batch 1 (indices 12..21), AI trả index cục bộ 0..9
+        return {
+          ok: true,
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        lines: Array.from({ length: 10 }, (_, idx) => ({
+                          index: idx,
+                          vi: `Dịch dòng ${12 + idx}`,
+                        })),
+                        vocab: [
+                          { word: 'Hang In There', meaningVi: 'trùng từ nên phải khử trùng', ipa: '', pos: 'idiom', exampleEn: 'Hang in there.', exampleVi: 'Kiên trì lên.' },
+                          { word: 'break down', meaningVi: 'suy sụp', ipa: '', pos: 'cụm động từ', exampleEn: 'I break down.', exampleVi: 'Tôi suy sụp.' },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        };
+      }
+      // Batch 2 (indices 22..23), AI trả index cục bộ 0..1
+      return {
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      lines: [
+                        { index: 0, vi: 'Dịch dòng 22' },
+                        { index: 1, vi: 'Dịch dòng 23' },
+                      ],
+                      vocab: [
+                        { word: 'fade away', meaningVi: 'tan biến dần', ipa: '', pos: 'cụm động từ', exampleEn: 'Fade away.', exampleVi: 'Tan biến dần.' },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await analyzeMusicLyricsWithGemini({
+      apiKey: 'AIza-music-batch-test',
+      title: 'Test Song',
+      artist: 'Test Artist',
+      lines,
+    });
+
+    // Giữ nguyên 2 câu đã dịch từ trước (resume)
+    expect(res.lines[0].vi).toBe('Bản dịch cũ 0');
+    expect(res.lines[1].vi).toBe('Bản dịch cũ 1');
+    // Tất cả 22 câu còn lại được dịch đúng vị trí, không ghi đè lên dòng 0..1
+    for (let i = 2; i < 24; i++) {
+      expect(res.lines[i].vi).toBe(`Dịch dòng ${i}`);
+    }
+    // Vocab được gom từ nhiều lô và khử trùng theo chữ thường
+    expect(res.vocab.map((v) => v.word)).toEqual(['hang in there', 'break down', 'fade away']);
+  });
+
+  it('analyzeGameDialogueWithGemini giữ đúng index ở lô sau và khử trùng từ vựng nhiều lô', async () => {
+    const lines = Array.from({ length: 22 }, (_, i) => ({
+      id: `g_${i}`,
+      startSec: i * 2,
+      speaker: 'Nhân vật',
+      en: `Dialogue line ${i}`,
+    }));
+
+    let call = 0;
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      call += 1;
+      if (call === 1) {
+        return {
+          ok: true,
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        lines: Array.from({ length: 20 }, (_, i) => ({
+                          index: i,
+                          speaker: 'Arthur',
+                          vi: `Thoại ${i}`,
+                        })),
+                        vocab: [{ word: 'watch your back', meaningVi: 'cẩn thận sau lưng', ipa: '', pos: 'cụm giao tiếp', exampleEn: 'Watch your back.', exampleVi: 'Cẩn thận sau lưng.' }],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      lines: [
+                        { index: 0, speaker: 'Sister', vi: 'Thoại 20' },
+                        { index: 1, speaker: 'Arthur', vi: 'Thoại 21' },
+                      ],
+                      vocab: [{ word: 'take a gamble', meaningVi: 'đánh cược', ipa: '', pos: 'idiom', exampleEn: 'Take a gamble.', exampleVi: 'Đánh cược.' }],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await analyzeGameDialogueWithGemini({
+      apiKey: 'AIza-game-batch-test',
+      gameTitle: 'RDR2',
+      sceneTitle: 'Station',
+      lines,
+    });
+
+    expect(res.lines[0].vi).toBe('Thoại 0');
+    expect(res.lines[0].speaker).toBe('Arthur');
+    expect(res.lines[20].vi).toBe('Thoại 20');
+    expect(res.lines[20].speaker).toBe('Sister');
+    expect(res.lines[21].vi).toBe('Thoại 21');
+    expect(res.vocab.map((v) => v.word)).toEqual(['watch your back', 'take a gamble']);
+  });
+
+  it('extractSupabaseErrorMessage đọc chính xác cả Error, Error subclass có code/details/hint lẫn PostgrestError (plain object)', () => {
+    expect(extractSupabaseErrorMessage(new Error('Network timeout'))).toBe('Network timeout');
+    const errSubclass = Object.assign(new Error('permission denied for table user_media_items'), {
+      code: '42501',
+      details: 'role authenticated lacks SELECT',
+      hint: 'Grant privileges',
+    });
+    expect(extractSupabaseErrorMessage(errSubclass)).toBe(
+      '[42501] permission denied for table user_media_items — role authenticated lacks SELECT — Grant privileges'
+    );
+    expect(
+      extractSupabaseErrorMessage({
+        code: '42501',
+        message: 'permission denied for table profiles',
+        details: 'role authenticated has no privilege',
+        hint: 'Run grant statements',
+      })
+    ).toBe('[42501] permission denied for table profiles — role authenticated has no privilege — Run grant statements');
+    expect(extractSupabaseErrorMessage({ code: 'PGRST116', message: 'No rows' })).toBe('[PGRST116] No rows');
+    expect(extractSupabaseErrorMessage(null)).toBe('');
+    expect(extractSupabaseErrorMessage(undefined)).toBe('');
+  });
+
+  it('xử lý chuỗi lỗi 400 thinkingConfig -> 400 JSON mode bằng cách tự gỡ responseMimeType và thành công', async () => {
+    let calls = 0;
+    const fetchMock = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      calls += 1;
+      const body = JSON.parse(String(init?.body || '{}'));
+      const cfg = body.generationConfig || {};
+      if (cfg.thinkingConfig) {
+        return {
+          ok: false,
+          status: 400,
+          text: async () => 'Invalid JSON payload: Unknown name "thinkingConfig"',
+        };
+      }
+      if (cfg.responseMimeType) {
+        return {
+          ok: false,
+          status: 400,
+          text: async () => 'JSON mode is not enabled for this model',
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      clarityScore: 88,
+                      transcriptEn: 'Hello there.',
+                      pronunciationVi: 'Rõ ràng.',
+                      intonationVi: 'Tự nhiên.',
+                      tipVi: 'Giữ nhịp đều.',
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await evaluateShadowingWithGemini({
+      apiKey: 'AIza-400-chain-test',
+      speaker: 'Arthur',
+      targetLineEn: 'Hello there.',
+      userTranscript: 'Hello there.',
+    });
+    expect(res.clarityScore).toBe(88);
+    expect(calls).toBe(3);
+  });
+
+  it('analyzeMusicLyricsWithGemini map chính xác khi AI đánh lại index 1-based (1..N) ở lô b >= 1', async () => {
+    const lines = Array.from({ length: 24 }, (_, i) => ({
+      id: `m1_${i}`,
+      startSec: i * 2,
+      en: `Lyric line ${i}`,
+    }));
+
+    let call = 0;
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      call += 1;
+      if (call === 1) {
+        return {
+          ok: true,
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        lines: Array.from({ length: 20 }, (_, idx) => ({
+                          index: idx,
+                          vi: `Bản dịch ${idx}`,
+                        })),
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        };
+      }
+      // Lô 2 (indices 20..23): AI trả về 1-based relative index 1, 2, 3, 4
+      return {
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      lines: [
+                        { index: 1, vi: 'Bản dịch 20' },
+                        { index: 2, vi: 'Bản dịch 21' },
+                        { index: 3, vi: 'Bản dịch 22' },
+                        { index: 4, vi: 'Bản dịch 23' },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await analyzeMusicLyricsWithGemini({
+      apiKey: 'AIza-one-based-batch',
+      title: 'One Based Song',
+      artist: 'Artist',
+      lines,
+    });
+
+    for (let i = 0; i < 24; i++) {
+      expect(res.lines[i].vi).toBe(`Bản dịch ${i}`);
+    }
   });
 });
