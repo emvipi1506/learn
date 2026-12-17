@@ -34,6 +34,9 @@ const GamesPage = lazy(() =>
 const SettingsPage = lazy(() =>
   import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
 );
+const KoreanTestPage = lazy(() =>
+  import('./pages/KoreanTestPage').then((m) => ({ default: m.KoreanTestPage }))
+);
 
 const VALID_TABS: NavTab[] = [
   'dashboard',
@@ -45,6 +48,7 @@ const VALID_TABS: NavTab[] = [
   'music',
   'games',
   'vocab',
+  'korean-test',
   'settings',
 ];
 
@@ -112,6 +116,7 @@ function AppShell() {
         {activeTab === 'music' && <MusicPage onNavigate={handleNavigate} />}
         {activeTab === 'games' && <GamesPage onNavigate={handleNavigate} />}
         {activeTab === 'vocab' && <VocabPage />}
+        {activeTab === 'korean-test' && <KoreanTestPage />}
         {activeTab === 'settings' && <SettingsPage />}
       </Suspense>
     </Layout>

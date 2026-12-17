@@ -7,6 +7,7 @@ import {
   Feather,
   Flame,
   Gamepad2,
+  GraduationCap,
   Headphones,
   LayoutDashboard,
   Layers,
@@ -42,6 +43,7 @@ const NAV_ITEMS: {
   { id: 'music', label: 'Âm Nhạc', icon: Music, group: 'realworld' },
   { id: 'games', label: 'Game AAA', icon: Gamepad2, group: 'realworld' },
   { id: 'vocab', label: 'Sổ Từ Vựng SRS', icon: Layers, group: 'tools' },
+  { id: 'korean-test', label: 'Tiếng Hàn 9–13', icon: GraduationCap, group: 'tools' },
   { id: 'settings', label: 'Tài Khoản & AI', icon: Settings, group: 'tools' },
 ];
 
@@ -73,7 +75,8 @@ export function Layout({ activeTab, onSelectTab, children }: LayoutProps) {
     activeTab === 'writing' ||
     activeTab === 'speaking' ||
     activeTab === 'music' ||
-    activeTab === 'games';
+    activeTab === 'games' ||
+    activeTab === 'korean-test';
 
   const handleMobileNav = (tab: NavTab) => {
     setSkillSheetOpen(false);
@@ -321,6 +324,7 @@ export function Layout({ activeTab, onSelectTab, children }: LayoutProps) {
                 {[
                   { id: 'music' as NavTab, name: 'Âm Nhạc', vi: 'Karaoke & Slang', icon: Music },
                   { id: 'games' as NavTab, name: 'Game AAA', vi: 'Cutscene & Shadowing', icon: Gamepad2 },
+                  { id: 'korean-test' as NavTab, name: 'Tiếng Hàn 9–13', vi: 'Thi Nghe & Ngữ pháp', icon: GraduationCap },
                 ].map((item) => {
                   const Icon = item.icon;
                   const active = activeTab === item.id;

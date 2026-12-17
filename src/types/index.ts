@@ -12,6 +12,7 @@ export type NavTab =
   | 'music'
   | 'games'
   | 'vocab'
+  | 'korean-test'
   | 'settings';
 
 export type ActNumber = 1 | 2 | 3 | 4;
